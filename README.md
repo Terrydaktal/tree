@@ -53,7 +53,7 @@ tree [OPTIONS] [PATH]
 - `--no-git`: Suppress Git status output.
 - `--deep`: Alias for `-L 20 -T 2`.
 - `-f, --follow-links`: Follow symbolic links.
-- `-S, --sizes`: Show proper recursive directory sizes (like `dust`).
+- `-S, --sizes`: Show proper recursive directory sizes (like `dust`), smallest first with the largest last by default.
 - `-H, --no-dedupe-hardlinks`: Disable inode dedup for `--sizes` (faster, may double-count hardlinks).
 - `-t, --times`: Show file modification times using the shared `ls`-style recent/old date layout.
 - `-c, --counts`: Show total recursive counts as `dirs` and `files` columns before the tree.
@@ -86,6 +86,11 @@ tree [OPTIONS] [PATH]
 Tree consumes the sibling `fsx` crate for shared metadata facts, Git-ignore matching, Git status
 parsing, path normalization, count formatting, and raw fzf path-cache output. Tree retains the
 tree-specific scan optimizations, sorting, truncation, reverse layout, and branch rendering here.
+
+When a recursive size scan reaches protected subtrees, Tree renders the readable portion and then
+reports the exact number of unreadable entries as
+`tree: recursive scan incomplete: N unreadable entries`; it still exits non-zero so callers cannot
+mistake a partial total for a complete one.
 
 ## License
 

@@ -277,8 +277,9 @@ fn shared_color_spec() -> &'static fsx::colors::ColorSpec {
 }
 
 fn cmp_name(a: &str, b: &str) -> Ordering {
-    a.to_ascii_lowercase()
-        .cmp(&b.to_ascii_lowercase())
+    a.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
         .then_with(|| a.cmp(b))
 }
 
@@ -336,12 +337,11 @@ fn sort_requires_metadata(sort: &Option<Vec<String>>) -> bool {
         .unwrap_or(false)
 }
 
-fn metadata_required(args: &Args) -> bool {
-    args.sizes
-        || args.times
-        || args.follow_links
-        || args.color != OutputMode::Never
-        || sort_requires_metadata(&args.sort)
+fn scan_metadata_required(args: &Args) -> bool {
+    // Classification and colours are presentation-only. print_node resolves
+    // them for the selected nodes after truncation; sort/size/link traversal
+    // still require a snapshot of entries that might never be printed.
+    args.sizes || args.times || args.follow_links || sort_requires_metadata(&args.sort)
 }
 
 fn validate_sort(args: &Args) -> Result<(), String> {
@@ -521,48 +521,40 @@ fn strip_ansi(line: &str) -> String {
 fn reverse_rendered_output(output: &[u8]) -> Vec<u8> {
     let text = String::from_utf8_lossy(output);
     let had_newline = text.ends_with('\n');
-    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    let plain_lines: Vec<String> = lines.iter().map(|line| strip_ansi(line)).collect();
+    let lines: Vec<&str> = text.lines().collect();
     let connector_index = |line: &str| {
         line.find("├── ")
             .or_else(|| line.find("└── "))
             .or_else(|| line.find("┌── "))
     };
-    let connector_column = |line: &str| {
-        connector_index(line)
-            .map(|index| line[..index].chars().count())
-            .unwrap_or(0)
-    };
-    let base_column = plain_lines
+    // Only the connector column survives ANSI stripping. Keep borrowed rows
+    // and these small keys, rather than two owned copies of every output row.
+    let columns: Vec<Option<usize>> = lines
         .iter()
-        .filter_map(|line| connector_index(line).map(|_| connector_column(line)))
-        .min()
-        .unwrap_or(0);
-    let depth = |line: &str| {
-        connector_index(line).map(|_| connector_column(line).saturating_sub(base_column) / 4)
-    };
+        .map(|line| {
+            let plain = strip_ansi(line);
+            connector_index(&plain).map(|index| plain[..index].chars().count())
+        })
+        .collect();
+    let base_column = columns.iter().flatten().copied().min().unwrap_or(0);
     let set_connector = |line: &mut String, connector: &str| {
-        if line.contains("├── ") {
-            *line = line.replacen("├── ", connector, 1);
-        } else if line.contains("└── ") {
-            *line = line.replacen("└── ", connector, 1);
-        } else if line.contains("┌── ") {
-            *line = line.replacen("┌── ", connector, 1);
+        if let Some(index) = connector_index(line) {
+            line.replace_range(index..index + "├── ".len(), connector);
         }
     };
-
-    lines.reverse();
-    let depths: Vec<Option<usize>> = plain_lines.iter().rev().map(|line| depth(line)).collect();
-    for line in &mut lines {
-        if line.contains("└── ") {
-            set_connector(line, "┌── ");
-        }
-    }
+    let mut result = Vec::with_capacity(output.len());
+    let mut row = String::new();
     let mut top_level_position = 0usize;
-    for (index, current_depth) in depths.iter().enumerate() {
-        if *current_depth == Some(0) {
+    for index in (0..lines.len()).rev() {
+        row.clear();
+        row.push_str(lines[index]);
+        if row.contains("└── ") {
+            set_connector(&mut row, "┌── ");
+        }
+        let depth = columns[index].map(|column| column.saturating_sub(base_column) / 4);
+        if depth == Some(0) {
             set_connector(
-                &mut lines[index],
+                &mut row,
                 if top_level_position == 0 {
                     "┌── "
                 } else {
@@ -571,23 +563,31 @@ fn reverse_rendered_output(output: &[u8]) -> Vec<u8> {
             );
             top_level_position += 1;
         }
-    }
-    if let Some(root) = lines.last_mut() {
-        let plain = strip_ansi(root);
-        if plain.trim() == "."
-            || (!plain.contains("──") && plain.split_whitespace().last() == Some("."))
-        {
-            if let Some(dot) = root.rfind('.') {
-                root.replace_range(dot.., "·");
+        if index == 0 {
+            let plain = strip_ansi(&row);
+            if (plain.trim() == "."
+                || (!plain.contains("──") && plain.split_whitespace().last() == Some(".")))
+                && let Some(dot) = row.rfind('.')
+            {
+                row.replace_range(dot.., "·");
             }
         }
+        result.extend_from_slice(row.as_bytes());
+        if index != 0 {
+            result.push(b'\n');
+        }
     }
-
-    let mut result = lines.join("\n").into_bytes();
     if had_newline {
         result.push(b'\n');
     }
     result
+}
+
+fn recursive_scan_error(errors: u64) -> String {
+    format!(
+        "tree: recursive scan incomplete: {errors} unreadable entr{}",
+        if errors == 1 { "y" } else { "ies" }
+    )
 }
 
 fn use_shallow_size_fast_path(args: &Args) -> bool {
@@ -742,12 +742,13 @@ fn main() {
     let use_colors = output_mode_enabled(args.color, stdout_is_tty);
     let use_hyperlinks = output_mode_enabled(args.hyperlink, stdout_is_tty);
 
-    // Configure Rayon thread pool
-    let _ = rayon::ThreadPoolBuilder::new()
-        .num_threads(args.threads)
-        .build_global();
-
-    let lscolors = LsColors::from_env().unwrap_or_default();
+    // jwalk owns the invocation's configured pool. Creating a global Rayon
+    // pool too doubles worker creation without providing any work for it.
+    let lscolors = if use_colors {
+        LsColors::from_env().unwrap_or_default()
+    } else {
+        LsColors::default()
+    };
 
     let root_path = args
         .path
@@ -761,7 +762,7 @@ fn main() {
     let root_abs = root_path
         .canonicalize()
         .unwrap_or_else(|_| root_path.clone());
-    let need_metadata = metadata_required(&args);
+    let need_metadata = scan_metadata_required(&args);
     let use_shallow_size_path = use_shallow_size_fast_path(&args);
     let gitignore_matcher = build_gitignore_matcher(&root_abs, args.ignore);
     let use_git = args.git && !args.no_git;
@@ -806,10 +807,6 @@ fn main() {
         git_statuses,
         ..scan
     };
-    if scan.errors != 0 {
-        eprintln!("tree: failed to read {} filesystem entries", scan.errors);
-        std::process::exit(1);
-    }
     if scan.overflowed {
         eprintln!(
             "tree: warning: one or more filesystem aggregates overflowed u64 and were saturated"
@@ -837,7 +834,12 @@ fn main() {
         &args,
         &scan,
         no_expand_git,
+        tree_sort(&args),
     );
+    let scan_errors = scan.errors;
+    // Nodes own all render facts. Release the duplicate paths, metadata and
+    // aggregate maps before allocating the rendered output.
+    drop(scan);
 
     let count_layout = if args.counts {
         root_node
@@ -963,6 +965,14 @@ fn main() {
         }
         eprintln!("failed to write output: {}", err);
     }
+    if scan_errors != 0 {
+        // Preserve the usable portion of a recursive listing. A true-size walk
+        // can encounter protected subtrees even when the requested root and
+        // its visible entries were readable; report the exact incomplete count
+        // after rendering, like Twig, while retaining a failing exit status.
+        eprintln!("{}", recursive_scan_error(scan_errors));
+        std::process::exit(1);
+    }
 }
 
 fn perform_shallow_size_scan(
@@ -1061,6 +1071,10 @@ fn perform_shallow_size_scan(
                 None
             };
 
+            // All entries of one directory contribute to the same three
+            // scopes. Merge once per scope, not under a shared lock per file.
+            let mut deltas = [0_u64; 3];
+            let mut local_overflow = false;
             for entry in children.iter_mut() {
                 let entry_res = match entry.as_mut() {
                     Ok(entry_res) => entry_res,
@@ -1123,25 +1137,19 @@ fn perform_shallow_size_scan(
                     };
                     let contribution = fsx::metadata::allocated_size(md);
                     if include_root && entry_path != scan_root {
-                        let mut slot = ts.entry(scan_root.clone()).or_insert(0);
-                        if fsx::overflow::checked_add_u64(&mut slot, contribution) {
-                            overflow.store(true, AtomicOrdering::Relaxed);
-                        }
+                        local_overflow |=
+                            fsx::overflow::checked_add_u64(&mut deltas[0], contribution);
                     }
                     if let Some(ref depth1_path) = visible_depth1 {
                         if include_visible(Some(depth1_path)) {
-                            let mut slot = ts.entry(depth1_path.clone()).or_insert(0);
-                            if fsx::overflow::checked_add_u64(&mut slot, contribution) {
-                                overflow.store(true, AtomicOrdering::Relaxed);
-                            }
+                            local_overflow |=
+                                fsx::overflow::checked_add_u64(&mut deltas[1], contribution);
                         }
                     }
                     if let Some(ref depth2_path) = visible_depth2 {
                         if include_visible(Some(depth2_path)) {
-                            let mut slot = ts.entry(depth2_path.clone()).or_insert(0);
-                            if fsx::overflow::checked_add_u64(&mut slot, contribution) {
-                                overflow.store(true, AtomicOrdering::Relaxed);
-                            }
+                            local_overflow |=
+                                fsx::overflow::checked_add_u64(&mut deltas[2], contribution);
                         }
                     }
                 }
@@ -1157,6 +1165,24 @@ fn perform_shallow_size_scan(
                 }
             }
 
+            for (path, value) in [
+                Some(&scan_root),
+                visible_depth1.as_ref(),
+                visible_depth2.as_ref(),
+            ]
+            .into_iter()
+            .zip(deltas)
+            {
+                if let Some(path) = path
+                    && value != 0
+                {
+                    let mut slot = ts.entry(path.clone()).or_insert(0);
+                    local_overflow |= fsx::overflow::checked_add_u64(&mut slot, value);
+                }
+            }
+            if local_overflow {
+                overflow.store(true, AtomicOrdering::Relaxed);
+            }
             if let Some(stubs_vec) = stubs {
                 if !stubs_vec.is_empty() {
                     dc.insert(current_path, stubs_vec);
@@ -1250,7 +1276,6 @@ fn perform_unified_scan(
     let dc = Arc::clone(&dir_children);
     let totals = dir_totals.as_ref().map(Arc::clone);
     let hardlinks = hardlink_sizes.as_ref().map(Arc::clone);
-    let classify_files = args.classify;
     let aggregate_requested = args.sizes || args.counts;
     let sdi = seen_dir_inodes.as_ref().map(Arc::clone);
     let vis = Arc::clone(&visible_inode_sets);
@@ -1318,9 +1343,7 @@ fn perform_unified_scan(
                     entry_res.read_children_path = None;
                 }
 
-                let m = if collect_entry_metadata
-                    || (classify_files && !entry_res.file_type.is_dir())
-                {
+                let m = if collect_entry_metadata {
                     entry_res.metadata().ok()
                 } else {
                     None
@@ -1482,6 +1505,74 @@ fn perform_unified_scan(
     }
 }
 
+#[derive(Clone, Copy)]
+enum TreeSortField {
+    Name,
+    Size,
+    Time,
+    Count,
+}
+
+#[derive(Clone, Copy)]
+struct TreeSort {
+    field: TreeSortField,
+    descending: bool,
+}
+
+fn tree_sort(args: &Args) -> Option<TreeSort> {
+    if let Some([field, order]) = args.sort.as_deref() {
+        let field = if field.eq_ignore_ascii_case("size") {
+            TreeSortField::Size
+        } else if ["time", "date", "mtime"]
+            .iter()
+            .any(|value| field.eq_ignore_ascii_case(value))
+        {
+            TreeSortField::Time
+        } else if ["count", "counts"]
+            .iter()
+            .any(|value| field.eq_ignore_ascii_case(value))
+        {
+            TreeSortField::Count
+        } else {
+            TreeSortField::Name
+        };
+        return Some(TreeSort {
+            field,
+            descending: order.eq_ignore_ascii_case("desc"),
+        });
+    }
+    let (field, descending) = if args.sizes && !args.times && !args.counts {
+        (TreeSortField::Size, false)
+    } else if args.times && !args.sizes && !args.counts {
+        (TreeSortField::Time, true)
+    } else if args.counts && !args.sizes && !args.times {
+        (TreeSortField::Count, true)
+    } else {
+        return None;
+    };
+    Some(TreeSort { field, descending })
+}
+
+fn sort_cached_tree_keys<K: Ord>(
+    entries: &mut Vec<&EntryStub>,
+    limit: usize,
+    descending: bool,
+    key: impl Fn(&EntryStub) -> K,
+) {
+    let mut keyed: Vec<_> = entries.drain(..).map(|entry| (key(entry), entry)).collect();
+    aggregation::sort_prefix(&mut keyed, limit, |(a_key, a), (b_key, b)| {
+        let primary = a_key.cmp(b_key);
+        if primary == Ordering::Equal {
+            a.path.cmp(&b.path)
+        } else if descending {
+            primary.reverse()
+        } else {
+            primary
+        }
+    });
+    entries.extend(keyed.into_iter().map(|(_, entry)| entry));
+}
+
 fn build_tree_from_cache(
     path: &Path,
     metadata: Option<Metadata>,
@@ -1491,6 +1582,7 @@ fn build_tree_from_cache(
     args: &Args,
     scan: &ScanResult,
     no_expand_git: bool,
+    sort: Option<TreeSort>,
 ) -> Option<Node> {
     let is_dir = metadata
         .as_ref()
@@ -1555,92 +1647,63 @@ fn build_tree_from_cache(
                 .filter(|stub| !args.dirs_only || stub.file_type.is_dir())
                 .collect::<Vec<_>>();
 
-            let sort_config = args
-                .sort
-                .as_ref()
-                .and_then(|v| match v.as_slice() {
-                    [field, order] => Some((field.to_lowercase(), order.to_lowercase())),
-                    _ => None,
-                })
-                .or_else(|| {
-                    if args.sizes && !args.times && !args.counts {
-                        Some(("size".to_string(), "desc".to_string()))
-                    } else if args.times && !args.sizes && !args.counts {
-                        Some(("time".to_string(), "desc".to_string()))
-                    } else if args.counts && !args.sizes && !args.times {
-                        Some(("count".to_string(), "desc".to_string()))
-                    } else {
-                        None
-                    }
-                });
-
             let limit = if depth == 0 {
                 entries.len()
             } else {
                 entries.len().min(args.trunc)
             };
-            if let Some((field, order)) = sort_config {
-                aggregation::sort_prefix(&mut entries, limit, |a, b| {
-                    let res = match field.as_str() {
-                        "size" => {
-                            let a_size = if args.sizes && a.file_type.is_dir() {
-                                scan.true_sizes.get(&a.path).map(|v| *v).unwrap_or(0)
+            if let Some(sort) = sort {
+                match sort.field {
+                    TreeSortField::Size => {
+                        sort_cached_tree_keys(&mut entries, limit, sort.descending, |entry| {
+                            if args.sizes && entry.file_type.is_dir() {
+                                scan.true_sizes.get(&entry.path).copied().unwrap_or(0)
                             } else {
-                                a.metadata
+                                entry
+                                    .metadata
                                     .as_ref()
                                     .map(fsx::metadata::allocated_size)
                                     .unwrap_or(0)
-                            };
-                            let b_size = if args.sizes && b.file_type.is_dir() {
-                                scan.true_sizes.get(&b.path).map(|v| *v).unwrap_or(0)
-                            } else {
-                                b.metadata
-                                    .as_ref()
-                                    .map(fsx::metadata::allocated_size)
-                                    .unwrap_or(0)
-                            };
-                            a_size.cmp(&b_size)
-                        }
-                        "time" | "date" | "mtime" => {
-                            let a_time = a.metadata.as_ref().and_then(|m| m.modified().ok());
-                            let b_time = b.metadata.as_ref().and_then(|m| m.modified().ok());
-                            a_time.cmp(&b_time)
-                        }
-                        "count" | "counts" => {
-                            let a_count = if a.file_type.is_dir() {
-                                scan.true_dir_counts
-                                    .get(&a.path)
-                                    .copied()
-                                    .unwrap_or(0)
-                                    .saturating_add(
-                                        scan.true_file_counts.get(&a.path).copied().unwrap_or(0),
-                                    )
-                            } else {
-                                1
-                            };
-                            let b_count = if b.file_type.is_dir() {
-                                scan.true_dir_counts
-                                    .get(&b.path)
-                                    .copied()
-                                    .unwrap_or(0)
-                                    .saturating_add(
-                                        scan.true_file_counts.get(&b.path).copied().unwrap_or(0),
-                                    )
-                            } else {
-                                1
-                            };
-                            a_count.cmp(&b_count)
-                        }
-                        _ => cmp_name(&a.name, &b.name),
-                    };
-                    if res == Ordering::Equal {
-                        a.path.cmp(&b.path)
-                    } else if order == "desc" {
-                        res.reverse()
-                    } else {
-                        res
+                            }
+                        })
                     }
-                });
+                    TreeSortField::Time => {
+                        sort_cached_tree_keys(&mut entries, limit, sort.descending, |entry| {
+                            entry
+                                .metadata
+                                .as_ref()
+                                .and_then(|metadata| metadata.modified().ok())
+                        })
+                    }
+                    TreeSortField::Count => {
+                        sort_cached_tree_keys(&mut entries, limit, sort.descending, |entry| {
+                            if entry.file_type.is_dir() {
+                                scan.true_dir_counts
+                                    .get(&entry.path)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    .saturating_add(
+                                        scan.true_file_counts
+                                            .get(&entry.path)
+                                            .copied()
+                                            .unwrap_or(0),
+                                    )
+                            } else {
+                                1
+                            }
+                        })
+                    }
+                    TreeSortField::Name => aggregation::sort_prefix(&mut entries, limit, |a, b| {
+                        let primary = cmp_name(&a.name, &b.name);
+                        if primary == Ordering::Equal {
+                            a.path.cmp(&b.path)
+                        } else if sort.descending {
+                            primary.reverse()
+                        } else {
+                            primary
+                        }
+                    }),
+                }
             } else {
                 // Plain default: type grouping (directories first), then
                 // alphabetical by name within each group.
@@ -1759,6 +1822,7 @@ fn build_tree_from_cache(
                     args,
                     scan,
                     no_expand_git,
+                    sort,
                 ) {
                     node.children.push(child_node);
                 }
@@ -1856,7 +1920,8 @@ fn print_node(
             write!(out, "├── ")?;
         }
 
-        let is_exec_file = !child.is_dir
+        let is_exec_file = (args.classify || use_colors)
+            && !child.is_dir
             && !child.is_symlink
             && child
                 .metadata
@@ -2025,6 +2090,76 @@ mod tests {
     use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt;
 
+    #[test]
+    fn name_comparison_matches_allocating_ascii_order() {
+        for a in ["", "a", "A", "Zoo", "zoo", "α", "é", "file12", "FILE2"] {
+            for b in ["", "b", "B", "Zoo", "zoo", "α", "É", "file2", "FILE12"] {
+                assert_eq!(
+                    cmp_name(a, b),
+                    a.to_ascii_lowercase()
+                        .cmp(&b.to_ascii_lowercase())
+                        .then_with(|| a.cmp(b))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn presentation_does_not_force_a_full_metadata_scan() {
+        for args in [
+            ["tree", "--color=auto", "-F"],
+            ["tree", "--color=always", "-d"],
+        ] {
+            assert!(!scan_metadata_required(&Args::parse_from(args)));
+        }
+        for flag in ["-S", "-f", "-t"] {
+            assert!(scan_metadata_required(&Args::parse_from(["tree", flag])));
+        }
+        assert!(scan_metadata_required(&Args::parse_from([
+            "tree", "--sort", "mtime", "asc"
+        ])));
+    }
+
+    #[test]
+    fn truncated_classified_listing_does_not_stat_each_hidden_candidate() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("wide");
+        std::fs::create_dir(&dir).unwrap();
+        for i in 0..32 {
+            std::fs::write(dir.join(format!("entry-{i:02}")), b"").unwrap();
+        }
+        let args = Args::parse_from(["tree", "-F", "-L", "2", "-T", "1", "--color=always"]);
+        let scan = perform_unified_scan(
+            temp.path(),
+            &args,
+            2,
+            scan_metadata_required(&args),
+            true,
+            false,
+            None,
+        );
+        let candidates = scan.dir_children.get(&dir).unwrap();
+        assert_eq!(candidates.len(), 32);
+        assert!(candidates.iter().all(|entry| entry.metadata.is_none()));
+    }
+
+    #[test]
+    fn reverse_render_preserves_ansi_links_and_newline_contract() {
+        let text = ".\n├── \x1b[31mred\x1b[0m\n└── \x1b]8;;file:///tmp/b\x1b\\b\x1b]8;;\x1b\\\n";
+        let expected =
+            "┌── \x1b]8;;file:///tmp/b\x1b\\b\x1b]8;;\x1b\\\n├── \x1b[31mred\x1b[0m\n·\n";
+        assert_eq!(
+            reverse_rendered_output(text.as_bytes()),
+            expected.as_bytes()
+        );
+        assert_eq!(
+            reverse_rendered_output(text.trim_end_matches('\n').as_bytes()),
+            expected.trim_end_matches('\n').as_bytes()
+        );
+        assert_eq!(reverse_rendered_output(b""), b"");
+        assert_eq!(reverse_rendered_output(b"\n"), b"\n");
+    }
+
     fn shallow_size_args(path: &Path) -> Args {
         Args::try_parse_from([
             OsString::from("tree"),
@@ -2057,6 +2192,18 @@ mod tests {
         let output = "  15.6G 2026-08-09 12:00 │   ├── directory/\n.\n";
         let reversed = reverse_rendered_output(output.as_bytes());
         assert!(String::from_utf8(reversed).is_ok());
+    }
+
+    #[test]
+    fn recursive_scan_error_uses_counted_entry_grammar() {
+        assert_eq!(
+            recursive_scan_error(1),
+            "tree: recursive scan incomplete: 1 unreadable entry"
+        );
+        assert_eq!(
+            recursive_scan_error(86),
+            "tree: recursive scan incomplete: 86 unreadable entries"
+        );
     }
 
     #[test]
@@ -2158,6 +2305,34 @@ mod tests {
             scan.true_sizes.get(&right_inner).copied(),
             Some(allocated(&right_inner) + payload_size)
         );
+    }
+
+    #[test]
+    fn shallow_reductions_count_shared_links_independently_at_both_visible_depths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let top = root.join("top");
+        let left = top.join("left");
+        let right = top.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let original = left.join("data");
+        std::fs::write(&original, vec![42; 8192]).unwrap();
+        std::fs::hard_link(&original, left.join("second-name")).unwrap();
+        std::fs::hard_link(&original, right.join("third-name")).unwrap();
+        let file_bytes = allocated(&original);
+        let top_bytes = allocated(&top) + allocated(&left) + allocated(&right) + file_bytes;
+        let mut args = shallow_size_args(root);
+        args.max_depth = 2;
+        for threads in [1, 4] {
+            args.threads = threads;
+            let scan = perform_shallow_size_scan(root, &args, true, false, None);
+            assert_eq!(scan.errors, 0);
+            assert_eq!(scan.true_sizes[root], allocated(root) + top_bytes);
+            assert_eq!(scan.true_sizes[&top], top_bytes);
+            assert_eq!(scan.true_sizes[&left], allocated(&left) + file_bytes);
+            assert_eq!(scan.true_sizes[&right], allocated(&right) + file_bytes);
+        }
     }
 
     #[test]
