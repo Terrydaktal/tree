@@ -700,10 +700,12 @@ fn parse_args_with_depth_shorthand() -> Args {
 fn main() {
     let mut args = parse_args_with_depth_shorthand();
     if args.build_info {
-        fsx::build_info::print_json(fsx::build_info::current(
-            env!("CARGO_PKG_NAME"),
-            env!("CARGO_PKG_VERSION"),
-        ));
+        let info = fsx::build_info::BuildInfo {
+            git_sha: env!("FSX_APP_GIT_SHA"),
+            git_dirty: env!("FSX_APP_GIT_DIRTY") == "true",
+            ..fsx::build_info::current(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+        };
+        fsx::build_info::print_json(info);
         return;
     }
     let reverse_requested = args.reverse;

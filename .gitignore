@@ -1,3 +1,5 @@
 /target
 .codex
+__pycache__/
+*.pyc
 .aider*

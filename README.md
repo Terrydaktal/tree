@@ -20,17 +20,23 @@ A modern, high-performance version of the `tree` utility written in Rust.
 ### Building from Source
 
 ```bash
-git clone https://github.com/Terrydaktal/tree.git
-cd tree
-cargo build --release
+cargo build --locked --release
 ```
 
-The optimized binary will be available at `../../target/release/tree`.
+Build in the standalone repository root. The optimized binary is `target/release/tree`.
+
+Cargo fetches the [shared fsx library](https://github.com/Terrydaktal/fsx-core)
+at the exact Git revision in `Cargo.toml` and `Cargo.lock`. Building this
+repository does not require a sibling checkout or a custom Git configuration.
+
+CI tests the default and minimal release binaries on Linux and cross-builds
+the no-default-feature ARM64 Android binary. To run the CLI tests locally,
+build the release binary and run `python3 -B -m unittest discover -s tests/output_contract -v`.
 
 ### System Integration (Linux/macOS)
 
 ```bash
-ln -sf $(pwd)/../../target/release/tree ~/.local/bin/tree
+ln -s "$PWD/target/release/tree" "$HOME/.local/bin/tree"
 ```
 
 ## Usage
@@ -81,9 +87,10 @@ tree [OPTIONS] [PATH]
 
 - `src/main.rs`: The core logic for directory traversal, tree construction, and rendering.
 - `Cargo.toml`: Dependency and optimization profile configuration.
-- `../../.cargo/config.toml`: Workspace-wide Cargo configuration.
+- `.cargo/config.toml`: Portable CPU defaults for release builds.
+- `tests/output_contract/`: Black-box tests with temporary filesystem fixtures and a reviewed rendering golden.
 
-Tree consumes the sibling `fsx` crate for shared metadata facts, Git-ignore matching, Git status
+Tree consumes the pinned `fsx` crate for shared metadata facts, Git-ignore matching, Git status
 parsing, path normalization, count formatting, and raw fzf path-cache output. Tree retains the
 tree-specific scan optimizations, sorting, truncation, reverse layout, and branch rendering here.
 

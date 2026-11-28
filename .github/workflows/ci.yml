@@ -1,0 +1,48 @@
+name: Verify tree
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        features: [default, minimal]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify locked dependencies, release artifact and output contracts
+        env:
+          FEATURE_SET: ${{ matrix.features }}
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          features=()
+          if [[ "$FEATURE_SET" == minimal ]]; then features+=(--no-default-features); fi
+          cargo test --locked --release "${features[@]}"
+          cargo build --locked --release "${features[@]}"
+          FSX_TREE_BIN="$PWD/target/release/tree" python3 -m unittest discover -s tests/output_contract -v
+          target/release/tree --build-info | jq -e --arg sha "$(git -C "$PWD" rev-parse HEAD)" '.git_sha == $sha and .package == "tree"'
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Link and inspect the minimal ARM64 Android release
+        run: |
+          ndk=${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:?Android NDK required}}
+          bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android24-clang"
+          test -x "$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
+          cargo build --locked --release --target aarch64-linux-android --no-default-features
+          artifact="target/aarch64-linux-android/release/tree"
+          "$bin/llvm-readelf" -h "$artifact" | grep -E 'Machine:.*AArch64'
+          needed=$("$bin/llvm-readelf" -d "$artifact")
+          if grep -qi sqlite <<< "$needed"; then exit 1; fi

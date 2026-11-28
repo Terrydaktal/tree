@@ -11,7 +11,7 @@ jemalloc = ["dep:jemallocator"]
 [dependencies]
 chrono = "0.4.44"
 clap = { version = "4.6.0", features = ["derive"] }
-fsx = { workspace = true, features = ["colors", "git", "ignore", "terminal"] }
+fsx = { git = "https://github.com/Terrydaktal/fsx-core.git", rev = "947de5532837bda503e815e3a43cc5010b08d53e", features = ["colors", "git", "ignore", "terminal"] }
 dashmap = { version = "6.1.0", features = ["rayon"] }
 is-terminal = "0.4.17"
 jwalk = "0.8.1"
@@ -22,3 +22,26 @@ jemallocator = { version = "0.5.4", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"
+incremental = false
+debug = 0
+debug-assertions = false
+overflow-checks = true
+
+[profile.diagnostic]
+inherits = "release"
+debug = 2
+strip = "none"
+lto = "thin"
+codegen-units = 16
+
+[profile.release-symbols]
+inherits = "release"
+debug = 2
+strip = "none"
