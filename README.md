@@ -29,6 +29,15 @@ Cargo fetches the [shared fsx library](https://github.com/Terrydaktal/fsx-core)
 at the exact Git revision in `Cargo.toml` and `Cargo.lock`. Building this
 repository does not require a sibling checkout or a custom Git configuration.
 
+Use a full Git clone (not a shallow clone or a source archive) and Python 3.11+
+at build time. `APP-VERSION` stores the manual history generation. The build
+freezes `0.GENERATION.COMMIT_COUNT-BUILD_COUNT` into `--version`, `-V`,
+`--build-info` and the ELF `.program_metadata` section. The commit count is
+from **this repository**; the per-commit build counter starts at zero and is
+stored locally in the ignored `.app-version/` directory. Git and Python are
+not needed to read the installed binary's version. The Cargo package version
+is independent of this display version.
+
 CI tests the default and minimal release binaries on Linux and cross-builds
 the no-default-feature ARM64 Android binary. To run the CLI tests locally,
 build the release binary and run `python3 -B -m unittest discover -s tests/output_contract -v`.

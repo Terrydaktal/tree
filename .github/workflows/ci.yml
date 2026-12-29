@@ -12,6 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Verify locked dependencies, release artifact and output contracts
@@ -31,6 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -44,5 +46,8 @@ jobs:
           cargo build --locked --release --target aarch64-linux-android --no-default-features
           artifact="target/aarch64-linux-android/release/tree"
           "$bin/llvm-readelf" -h "$artifact" | grep -E 'Machine:.*AArch64'
+          prefix="$(cat APP-VERSION).$(git -C "$PWD" rev-list --count HEAD)-"
+          "$bin/llvm-objcopy" --dump-section ".program_metadata=$RUNNER_TEMP/version.record" "$artifact" "$RUNNER_TEMP/check.elf"
+          python3 -c 'import pathlib,re,sys; data=pathlib.Path(sys.argv[1]).read_bytes(); assert re.fullmatch(b"PROGRAM-METADATA-V1\ntree\n" + re.escape(sys.argv[2].encode()) + rb"(?:0|[1-9][0-9]*)" + b"\nnone\n",data), data' "$RUNNER_TEMP/version.record" "$prefix"
           needed=$("$bin/llvm-readelf" -d "$artifact")
           if grep -qi sqlite <<< "$needed"; then exit 1; fi
