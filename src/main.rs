@@ -126,9 +126,9 @@ struct Args {
     #[arg(long, num_args = 2, value_names = ["FIELD", "ORDER"], overrides_with = "sort")]
     sort: Option<Vec<String>>,
 
-    /// Number of threads to use
-    #[arg(short = 'j', long, default_value = "8", overrides_with = "threads")]
-    threads: usize,
+    /// Scan workers (default: 1 on rotational disks, otherwise up to 8)
+    #[arg(short = 'j', long, overrides_with = "threads")]
+    threads: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -632,6 +632,15 @@ fn shallow_visible_ancestors(
     (depth1, depth2)
 }
 
+fn scan_parallelism(root: &Path, threads: Option<usize>) -> jwalk::Parallelism {
+    let workers = threads.unwrap_or_else(|| fsx::storage::for_path(root).scan_threads(8));
+    if workers == 1 {
+        jwalk::Parallelism::Serial
+    } else {
+        jwalk::Parallelism::RayonNewPool(workers)
+    }
+}
+
 fn parse_args_with_depth_shorthand() -> Args {
     let mut raw_args: Vec<OsString> = std::env::args_os().collect();
     if raw_args.len() >= 2 {
@@ -1040,7 +1049,7 @@ fn perform_shallow_size_scan(
         .skip_hidden(!show_all)
         .follow_links(args.follow_links)
         .max_depth(root_scan_max_depth)
-        .parallelism(jwalk::Parallelism::RayonNewPool(args.threads))
+        .parallelism(scan_parallelism(root, args.threads))
         .process_read_dir(move |depth, path, _state, children| {
             let depth = depth.unwrap_or(0);
             let current_path = if path.is_absolute() {
@@ -1291,7 +1300,7 @@ fn perform_unified_scan(
         .skip_hidden(!show_all)
         .follow_links(args.follow_links)
         .max_depth(scan_max_depth)
-        .parallelism(jwalk::Parallelism::RayonNewPool(args.threads))
+        .parallelism(scan_parallelism(root, args.threads))
         .process_read_dir(move |depth, path, _state, children| {
             let depth = depth.unwrap_or(0);
             let current_path = if path.is_absolute() {
@@ -2327,7 +2336,7 @@ mod tests {
         let mut args = shallow_size_args(root);
         args.max_depth = 2;
         for threads in [1, 4] {
-            args.threads = threads;
+            args.threads = Some(threads);
             let scan = perform_shallow_size_scan(root, &args, true, false, None);
             assert_eq!(scan.errors, 0);
             assert_eq!(scan.true_sizes[root], allocated(root) + top_bytes);

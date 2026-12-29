@@ -74,7 +74,7 @@ tree [OPTIONS] [PATH]
   - `-t` only: `time desc`
   - `-c` only: `(dirs + files) desc`
   - otherwise: type grouping (directories first), then alphabetical by name
-- `-j, --threads <THREADS>`: Number of threads to use (default: 8).
+- `-j, --threads <THREADS>`: Override scan workers (default: 1 on rotational disks, otherwise 8).
 - `--color[=always|auto|never]`: Control ANSI color output (default: `never`; bare `--color` means `always`).
 - `--hyperlink[=always|auto|never]`: Control OSC 8 hyperlinks (default: `auto`; bare `--hyperlink` means `always`).
 - Hyperlinks use the shared Unearth-compatible `file://` format. Visible item
@@ -90,7 +90,7 @@ tree [OPTIONS] [PATH]
 - `.cargo/config.toml`: Portable CPU defaults for release builds.
 - `tests/output_contract/`: Black-box tests with temporary filesystem fixtures and a reviewed rendering golden.
 
-Tree consumes the pinned `fsx` crate for shared metadata facts, Git-ignore matching, Git status
+Tree consumes the `fsx` crate for shared metadata facts, Git-ignore matching, Git status
 parsing, path normalization, count formatting, and raw fzf path-cache output. Tree retains the
 tree-specific scan optimizations, sorting, truncation, reverse layout, and branch rendering here.
 
