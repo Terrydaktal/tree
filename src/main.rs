@@ -1,5 +1,6 @@
 #[path = "../build-support/app_version_runtime.rs"]
 mod app_version_runtime;
+mod physical;
 
 use chrono::{DateTime, Datelike, Local};
 use clap::{Parser, ValueEnum};
@@ -771,7 +772,9 @@ fn main() {
     let use_git = args.git && !args.no_git;
 
     // PHASE 1: Scan
-    let scan = if use_shallow_size_path {
+    let scan = if let Some(scan) = physical::scan(&root_abs, &args, show_all, no_expand_git) {
+        scan
+    } else if use_shallow_size_path {
         perform_shallow_size_scan(
             &root_abs,
             &args,

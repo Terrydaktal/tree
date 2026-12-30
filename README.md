@@ -27,6 +27,10 @@ Build in the standalone repository root. The optimized binary is `target/release
 
 Cargo fetches the [shared fsx library](https://github.com/Terrydaktal/fsx-core)
 at the revision pinned in `Cargo.toml` and `Cargo.lock`. No sibling checkout is required.
+The default `index` feature lets unfiltered recursive listings with hidden
+entries at depths 1 to 4 reuse a clean watcher index. Tree falls back to a live
+scan when coverage is missing or stale. For a SQLite-free build with jemalloc,
+use `cargo build --locked --release --no-default-features --features jemalloc`.
 
 Use a full Git clone (not a shallow clone or a source archive) and Python 3.11+
 at build time. `APP-VERSION` stores the manual history generation. The build
