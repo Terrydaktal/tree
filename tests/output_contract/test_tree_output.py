@@ -178,27 +178,92 @@ class TreeOutputContractTests(unittest.TestCase):
         finally:
             blocked.chmod(0o700)
 
-    def test_recursive_size_defaults_to_largest_last_and_reverse_inverts_it(self) -> None:
-        small = self.fixture.write("src/small-size", "s")
-        large = self.fixture.write("src/large-size", "l" * 65536)
-        ascending = run_tool(
-            "tree",
-            ["-S", "-L", "1", "--color", "never", "--hyperlink", "never", self.fixture.src],
-        )
-        descending = run_tool(
-            "tree",
-            ["-S", "-r", "-L", "1", "--color", "never", "--hyperlink", "never", self.fixture.src],
-        )
-        self.assertEqual(ascending.returncode, 0, ascending.plain)
-        self.assertEqual(descending.returncode, 0, descending.plain)
-        ascending_names = [
-            line.rsplit(maxsplit=1)[-1] for line in output_lines(ascending) if "──" in line
-        ]
-        descending_names = [
-            line.rsplit(maxsplit=1)[-1] for line in output_lines(descending) if "──" in line
-        ]
-        self.assertLess(ascending_names.index(small.name), ascending_names.index(large.name))
-        self.assertLess(descending_names.index(large.name), descending_names.index(small.name))
+    def test_recursive_sizes_default_to_root_last_and_reverse_restores_root_first(self) -> None:
+        root = self.fixture.mkdir("sizes")
+        for folder, scale in (("a-small", 1), ("z-large", 4)):
+            directory = self.fixture.mkdir(f"sizes/{folder}")
+            (directory / "small").write_bytes(os.urandom(scale * 16384))
+            (directory / "large").write_bytes(os.urandom(scale * 65536))
+
+        args = ["-S", "-L", "2", "--color=always", "--hyperlink=always"]
+        normal = run_tool("tree", args, cwd=root)
+        flipped = run_tool("tree", [*args, "-r"], cwd=root)
+        self.assertEqual(normal.returncode, 0, normal.plain)
+        self.assertEqual(flipped.returncode, 0, flipped.plain)
+        expected = ["small", "large", "a-small", "small", "large", "z-large", "."]
+        self.assertEqual([row.split()[-1] for row in output_lines(normal)], expected)
+        self.assertEqual([row.split()[-1] for row in output_lines(flipped)], expected[::-1])
+        self.assertEqual(flipped.stdout.splitlines()[0], normal.stdout.splitlines()[-1])
+        self.assertEqual(osc8_links(normal.stdout)[-1][1], ".")
+
+    def test_implicit_flip_only_applies_to_size_sort(self) -> None:
+        for flags in ([], ["-l"], ["-S", "-c"], ["-S", "--sort", "size", "desc"],
+                      ["-S", "--sort", "size", "asc"], ["-S", "--sort", "name", "asc"]):
+            for reverse in (False, True):
+                with self.subTest(flags=flags, reverse=reverse):
+                    args = [*flags, "-L", "1", "--color=never", "--hyperlink=never"]
+                    if reverse:
+                        args.append("-r")
+                    result = run_tool("tree", args, cwd=self.fixture.src)
+                    self.assertEqual(result.returncode, 0, result.plain)
+                    root_row = output_lines(result)[-1 if reverse else 0]
+                    self.assertEqual(root_row.split()[-1], ".", result.plain)
+
+    def test_truncated_sizes_keep_largest_and_sum_only_omitted_entries(self) -> None:
+        root = self.fixture.mkdir("sizes/bucket").parent
+        bucket = root / "bucket"
+        for i in range(12):
+            (bucket / f"item-{i:02}").write_bytes(os.urandom(i * 16384))
+
+        def listing(*flags: str) -> tuple[list[str], str]:
+            result = run_tool("tree", ["-S", "-L", "2", *flags, root])
+            self.assertEqual(result.returncode, 0, result.plain)
+            rows = output_lines(result)
+            names = [row.split()[-1] for row in rows if "item-" in row]
+            return names, next(row.strip() for row in rows if "... and " in row)
+
+        names, summary = listing()
+        self.assertEqual(names, [f"item-{i:02}" for i in range(2, 12)])
+        omitted_kib = (bucket / "item-01").stat().st_blocks / 2
+        self.assertEqual(summary, f"{omitted_kib:.1f}K     ┌── ... and 2 more files")
+        self.assertEqual(listing("-T", "2")[0], ["item-10", "item-11"])
+        self.assertEqual(listing("-T", "2", "-r")[0], ["item-11", "item-10"])
+        self.assertEqual(listing("-T", "2", "--sort", "size", "desc")[0], ["item-11", "item-10"])
+        self.assertEqual(listing("-T", "2", "--sort", "size", "asc")[0], ["item-00", "item-01"])
+
+    def test_truncated_directory_sizes_use_recursive_totals_and_break_ties_by_path(self) -> None:
+        root = self.fixture.mkdir("sizes/bucket").parent
+        for name in ("z-empty", "a-empty", "largest", "middle"):
+            (root / "bucket" / name).mkdir()
+        (root / "bucket/middle/data").write_bytes(os.urandom(65536))
+        (root / "bucket/largest/data").write_bytes(os.urandom(131072))
+        (root / "bucket/excluded").write_bytes(os.urandom(262144))
+        result = run_tool("tree", ["-S", "-d", "-L", "2", "-T", "3", root])
+        self.assertEqual(result.returncode, 0, result.plain)
+        rows = output_lines(result)
+        self.assertEqual([row.split()[-1] for row in rows[1:-2]], ["a-empty", "middle", "largest"])
+        self.assertTrue(rows[0].endswith("... and 1 more dir"), result.plain)
+
+    def test_omitted_summary_dims_fields_but_not_tree_guides(self) -> None:
+        root = self.fixture.mkdir("summary")
+        self.fixture.write("summary/bucket/one")
+        self.fixture.write("summary/bucket/two")
+        self.fixture.write("summary/last", "")
+        for flags, connector in [(["-S"], "┌──"), (["-S", "-r"], "└──"), (["-l"], "└──"), ([], "└──")]:
+            with self.subTest(flags=flags):
+                args = [*flags, "-T", "1", "--no-git", "--hyperlink=never", root]
+                result = run_tool("tree", ["--color=always", *args])
+                plain = run_tool("tree", ["--color=never", *args])
+                self.assertEqual(result.returncode, 0, result.plain)
+                self.assertEqual(strip_terminal_controls(result.stdout), plain.stdout)
+                line, = [row for row in result.stdout.splitlines() if "... and " in row]
+                prefix, label = line.split(f"│   {connector} ")
+                self.assertEqual(label, "\x1b[2m... and 1 more file\x1b[0m")
+                if flags:
+                    self.assertTrue(prefix.startswith("\x1b[2m\x1b[38;2;"), repr(line))
+                    self.assertTrue(prefix.rstrip().endswith("\x1b[0m"), repr(line))
+                else:
+                    self.assertEqual(prefix, "")
 
     def test_always_color_and_hyperlink_emit_real_terminal_sequences(self) -> None:
         colored = run_tool(

@@ -26,8 +26,7 @@ cargo build --locked --release
 Build in the standalone repository root. The optimized binary is `target/release/tree`.
 
 Cargo fetches the [shared fsx library](https://github.com/Terrydaktal/fsx-core)
-at the exact Git revision in `Cargo.toml` and `Cargo.lock`. Building this
-repository does not require a sibling checkout or a custom Git configuration.
+at the revision pinned in `Cargo.toml` and `Cargo.lock`. No sibling checkout is required.
 
 Use a full Git clone (not a shallow clone or a source archive) and Python 3.11+
 at build time. `APP-VERSION` stores the manual history generation. The build
@@ -68,23 +67,24 @@ tree [OPTIONS] [PATH]
 - `--no-git`: Suppress Git status output.
 - `--deep`: Alias for `-L 20 -T 2`.
 - `-f, --follow-links`: Follow symbolic links.
-- `-S, --sizes`: Show proper recursive directory sizes (like `dust`), smallest first with the largest last by default.
+- `-S, --sizes`: Show recursive sizes with the largest entries nearest the bottom and the root on the last line.
 - `-H, --no-dedupe-hardlinks`: Disable inode dedup for `--sizes` (faster, may double-count hardlinks).
 - `-t, --times`: Show file modification times using the shared `ls`-style recent/old date layout.
 - `-c, --counts`: Show total recursive counts as `dirs` and `files` columns before the tree.
 - `-l`: Alias for `-Stc` (show sizes, times, and counts).
-- `-r, --reverse`: Reverse the final displayed output lines in memory without rescanning or launching a second process.
+- `-r, --reverse`: Flip the displayed tree vertically without rescanning. With `-S` this puts the root at the top and shows the largest entries first. With plain `tree` or an explicit `--sort` it puts the root at the bottom.
 - `--cache-raw`: Write shown full paths to session-scoped files in `/tmp/fzf-history-$USER/`:
   - `universal-last-dirs-<pid>`
   - `universal-last-files-<pid>`
 - `--sort <FIELD> <ORDER>`: Sort all levels by `name`, `size`, or `time` in `asc` or `desc` order.
 - Default ordering (without `--sort`) is:
-  - `-S` only: `size desc`
+  - `-S` only: keep the largest `-T` entries (default 10) at depth 2 and deeper, then flip the tree so siblings appear smallest to largest. The summary covers only omitted entries. Use `--sort size asc` to select the smallest entries instead and keep the root at the top.
   - `-t` only: `time desc`
   - `-c` only: `(dirs + files) desc`
   - otherwise: type grouping (directories first), then alphabetical by name
 - `-j, --threads <THREADS>`: Override scan workers (default: 1 on rotational disks, otherwise 8).
 - `--color[=always|auto|never]`: Control ANSI color output (default: `never`; bare `--color` means `always`).
+  - Sizes blend from green through yellow (1 GiB) to dark red (500 GiB). Sizes of 500 GiB or more are bold. A nonempty `NO_COLOR` disables automatic colour. Omitted rows are dimmed.
 - `--hyperlink[=always|auto|never]`: Control OSC 8 hyperlinks (default: `auto`; bare `--hyperlink` means `always`).
 - Hyperlinks use the shared Unearth-compatible `file://` format. Visible item
   names link directly to the item, so clicking a directory opens it and a

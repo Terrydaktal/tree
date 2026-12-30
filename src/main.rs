@@ -93,7 +93,7 @@ struct Args {
     #[arg(short = 'f', long, overrides_with = "follow_links")]
     follow_links: bool,
 
-    /// Show proper recursive directory sizes
+    /// Show recursive sizes; by default keep the largest entries with the root at the bottom
     #[arg(short = 'S', long, overrides_with = "sizes")]
     sizes: bool,
 
@@ -117,7 +117,7 @@ struct Args {
     #[arg(short = 'l', overrides_with = "long_listing")]
     long_listing: bool,
 
-    /// Reverse the final displayed output lines
+    /// Flip the displayed tree vertically (with -S, put the root back at the top)
     #[arg(short = 'r', long, overrides_with = "reverse")]
     reverse: bool,
 
@@ -149,8 +149,10 @@ fn output_mode_enabled(mode: OutputMode, is_tty: bool) -> bool {
     }
 }
 
-fn format_size(bytes: u64) -> String {
-    fsx::format_size_compact(bytes)
+fn write_size(out: &mut dyn Write, bytes: u64, colors: bool) -> io::Result<()> {
+    let label = fsx::format_size_compact(bytes);
+    let field = fsx::terminal::size_field(&label, bytes, colors);
+    write!(out, "{field:>SIZE_COL_WIDTH$} ")
 }
 
 const SIZE_COL_WIDTH: usize = 7; // fits "1000.0K"
@@ -566,15 +568,6 @@ fn reverse_rendered_output(output: &[u8]) -> Vec<u8> {
             );
             top_level_position += 1;
         }
-        if index == 0 {
-            let plain = strip_ansi(&row);
-            if (plain.trim() == "."
-                || (!plain.contains("──") && plain.split_whitespace().last() == Some(".")))
-                && let Some(dot) = row.rfind('.')
-            {
-                row.replace_range(dot.., "·");
-            }
-        }
         result.extend_from_slice(row.as_bytes());
         if index != 0 {
             result.push(b'\n');
@@ -721,11 +714,6 @@ fn main() {
         fsx::build_info::print_json(info);
         return;
     }
-    let reverse_requested = args.reverse;
-    // Reverse is applied after rendering so it reuses the same scan and does
-    // not execute a second process with a different metadata snapshot.
-    args.reverse = false;
-
     if args.long_listing {
         args.sizes = true;
         args.times = true;
@@ -754,10 +742,10 @@ fn main() {
     }
 
     let stdout_is_tty = io::stdout().is_terminal();
-    let use_colors = output_mode_enabled(args.color, stdout_is_tty);
+    let use_colors = output_mode_enabled(args.color, fsx::terminal::auto_color(stdout_is_tty));
     let use_hyperlinks = output_mode_enabled(args.hyperlink, stdout_is_tty);
 
-    // jwalk owns the invocation's configured pool. Creating a global Rayon
+    // The walker owns the invocation's configured pool. Creating a global Rayon
     // pool too doubles worker creation without providing any work for it.
     let lscolors = if use_colors {
         LsColors::from_env().unwrap_or_default()
@@ -840,6 +828,11 @@ fn main() {
     let root_file_type = root_abs.symlink_metadata().ok().map(|m| m.file_type());
 
     // PHASE 2: In-Memory Tree Build (Zero Disk IO)
+    let sort = tree_sort(&args);
+    // Select the largest entries before flipping, so -r changes only the
+    // layout, not which entries survive truncation. Explicit sorts opt out.
+    let implicit_size_sort =
+        args.sort.is_none() && sort.is_some_and(|s| matches!(s.field, TreeSortField::Size));
     let root_node = build_tree_from_cache(
         &root_abs,
         root_metadata,
@@ -849,7 +842,7 @@ fn main() {
         &args,
         &scan,
         no_expand_git,
-        tree_sort(&args),
+        sort,
     );
     let scan_errors = scan.errors;
     // Nodes own all render facts. Release the duplicate paths, metadata and
@@ -909,19 +902,7 @@ fn main() {
         }
         if args.sizes {
             let root_size = root_node.as_ref().map(|n| n.true_size).unwrap_or(0);
-            let size_str = format_size(root_size);
-            if use_colors {
-                write!(
-                    out,
-                    "{}{:>width$}{} ",
-                    "\x1b[1;36m",
-                    size_str,
-                    "\x1b[0m",
-                    width = SIZE_COL_WIDTH
-                )?;
-            } else {
-                write!(out, "{:>width$} ", size_str, width = SIZE_COL_WIDTH)?;
-            }
+            write_size(&mut out, root_size, use_colors)?;
         }
         if args.times {
             write!(out, "{:>17}", "")?;
@@ -968,7 +949,7 @@ fn main() {
         }
     }
 
-    let rendered = if reverse_requested {
+    let rendered = if args.reverse ^ implicit_size_sort {
         reverse_rendered_output(&out)
     } else {
         out
@@ -999,12 +980,11 @@ fn perform_shallow_size_scan(
 ) -> ScanResult {
     let dir_children = Arc::new(DashMap::with_hasher(FxBuildHasher::default()));
     let true_sizes = Arc::new(DashMap::with_hasher(FxBuildHasher::default()));
-    let use_inode_dedup = !args.no_dedupe_hardlinks;
-    let seen_inodes = if use_inode_dedup {
-        Some(Arc::new(DashSet::with_hasher(FxBuildHasher::default())))
-    } else {
-        None
-    };
+    let dedup = (!args.no_dedupe_hardlinks).then(|| {
+        let root_inodes = Arc::new(DashSet::with_hasher(FxBuildHasher::default()));
+        let visible_inodes: VisibleInodeSets = Arc::new(DashMap::new());
+        (root_inodes, visible_inodes)
+    });
     let seen_dir_inodes = if args.follow_links {
         Some(Arc::new(DashSet::with_hasher(FxBuildHasher::default())))
     } else {
@@ -1017,7 +997,6 @@ fn perform_shallow_size_scan(
             seen.insert((metadata.dev(), metadata.ino()));
         }
     }
-    let visible_inode_sets: VisibleInodeSets = Arc::new(DashMap::new());
     let aggregate_requested = args.sizes || args.counts;
     if let Ok(root_meta) = root.symlink_metadata() {
         true_sizes.insert(
@@ -1028,9 +1007,7 @@ fn perform_shallow_size_scan(
 
     let dc = Arc::clone(&dir_children);
     let ts = Arc::clone(&true_sizes);
-    let si = seen_inodes.as_ref().map(Arc::clone);
     let sdi = seen_dir_inodes.as_ref().map(Arc::clone);
-    let vis = Arc::clone(&visible_inode_sets);
     let errors = Arc::clone(&scan_errors);
     let overflow = Arc::clone(&aggregate_overflow);
     let follow_links = args.follow_links;
@@ -1128,41 +1105,36 @@ fn perform_shallow_size_scan(
                 }
 
                 if let Some(ref md) = metadata {
-                    let include_root = if let Some(ref si_map) = si {
-                        if !entry_res.file_type.is_dir() && md.nlink() > 1 {
-                            si_map.insert((md.dev(), md.ino()))
-                        } else {
-                            true
-                        }
-                    } else {
-                        true
-                    };
-                    let include_visible = |ancestor: Option<&PathBuf>| {
-                        let Some(ancestor) = ancestor else {
-                            return include_root;
-                        };
-                        if entry_res.file_type.is_dir() || md.nlink() <= 1 {
+                    let hardlink = dedup
+                        .as_ref()
+                        .filter(|_| !entry_res.file_type.is_dir() && md.nlink() > 1);
+                    let include = |ancestor: Option<&PathBuf>| {
+                        let Some((root_inodes, visible_inodes)) = hardlink else {
                             return true;
-                        }
-                        let set = vis
+                        };
+                        let inode = (md.dev(), md.ino());
+                        let Some(ancestor) = ancestor else {
+                            return root_inodes.insert(inode);
+                        };
+                        let set = visible_inodes
                             .entry(ancestor.clone())
                             .or_insert_with(|| Arc::new(DashSet::new()))
                             .clone();
-                        set.insert((md.dev(), md.ino()))
+                        set.insert(inode)
                     };
                     let contribution = fsx::metadata::allocated_size(md);
-                    if include_root && entry_path != scan_root {
+                    if entry_path != scan_root && include(None) {
                         local_overflow |=
                             fsx::overflow::checked_add_u64(&mut deltas[0], contribution);
                     }
                     if let Some(ref depth1_path) = visible_depth1 {
-                        if include_visible(Some(depth1_path)) {
+                        if include(Some(depth1_path)) {
                             local_overflow |=
                                 fsx::overflow::checked_add_u64(&mut deltas[1], contribution);
                         }
                     }
                     if let Some(ref depth2_path) = visible_depth2 {
-                        if include_visible(Some(depth2_path)) {
+                        if include(Some(depth2_path)) {
                             local_overflow |=
                                 fsx::overflow::checked_add_u64(&mut deltas[2], contribution);
                         }
@@ -1529,12 +1501,19 @@ enum TreeSortField {
 }
 
 #[derive(Clone, Copy)]
+enum TreeSortOrder {
+    Ascending,
+    Descending,
+}
+
+#[derive(Clone, Copy)]
 struct TreeSort {
     field: TreeSortField,
-    descending: bool,
+    order: TreeSortOrder,
 }
 
 fn tree_sort(args: &Args) -> Option<TreeSort> {
+    use TreeSortOrder::*;
     if let Some([field, order]) = args.sort.as_deref() {
         let field = if field.eq_ignore_ascii_case("size") {
             TreeSortField::Size
@@ -1553,38 +1532,42 @@ fn tree_sort(args: &Args) -> Option<TreeSort> {
         };
         return Some(TreeSort {
             field,
-            descending: order.eq_ignore_ascii_case("desc"),
+            order: if order.eq_ignore_ascii_case("desc") {
+                Descending
+            } else {
+                Ascending
+            },
         });
     }
-    let (field, descending) = if args.sizes && !args.times && !args.counts {
-        (TreeSortField::Size, false)
+    let (field, order) = if args.sizes && !args.times && !args.counts {
+        (TreeSortField::Size, Descending)
     } else if args.times && !args.sizes && !args.counts {
-        (TreeSortField::Time, true)
+        (TreeSortField::Time, Descending)
     } else if args.counts && !args.sizes && !args.times {
-        (TreeSortField::Count, true)
+        (TreeSortField::Count, Descending)
     } else {
         return None;
     };
-    Some(TreeSort { field, descending })
+    Some(TreeSort { field, order })
 }
 
 fn sort_cached_tree_keys<K: Ord>(
     entries: &mut Vec<&EntryStub>,
     limit: usize,
-    descending: bool,
+    order: TreeSortOrder,
     key: impl Fn(&EntryStub) -> K,
 ) {
     let mut keyed: Vec<_> = entries.drain(..).map(|entry| (key(entry), entry)).collect();
-    aggregation::sort_prefix(&mut keyed, limit, |(a_key, a), (b_key, b)| {
-        let primary = a_key.cmp(b_key);
-        if primary == Ordering::Equal {
-            a.path.cmp(&b.path)
-        } else if descending {
-            primary.reverse()
-        } else {
-            primary
-        }
-    });
+    let ascending = |(ak, a): &(K, &EntryStub), (bk, b): &(K, &EntryStub)| {
+        ak.cmp(bk).then_with(|| a.path.cmp(&b.path))
+    };
+    let descending = |(ak, a): &(K, &EntryStub), (bk, b): &(K, &EntryStub)| {
+        bk.cmp(ak).then_with(|| a.path.cmp(&b.path))
+    };
+    match order {
+        TreeSortOrder::Ascending => aggregation::sort_prefix(&mut keyed, limit, ascending),
+        TreeSortOrder::Descending => aggregation::sort_prefix(&mut keyed, limit, descending),
+    }
     entries.extend(keyed.into_iter().map(|(_, entry)| entry));
 }
 
@@ -1667,23 +1650,24 @@ fn build_tree_from_cache(
             } else {
                 entries.len().min(args.trunc)
             };
+            let entry_size = |entry: &EntryStub| {
+                if args.sizes && entry.file_type.is_dir() {
+                    scan.true_sizes.get(&entry.path).copied().unwrap_or(0)
+                } else {
+                    entry
+                        .metadata
+                        .as_ref()
+                        .map(fsx::metadata::allocated_size)
+                        .unwrap_or(0)
+                }
+            };
             if let Some(sort) = sort {
                 match sort.field {
                     TreeSortField::Size => {
-                        sort_cached_tree_keys(&mut entries, limit, sort.descending, |entry| {
-                            if args.sizes && entry.file_type.is_dir() {
-                                scan.true_sizes.get(&entry.path).copied().unwrap_or(0)
-                            } else {
-                                entry
-                                    .metadata
-                                    .as_ref()
-                                    .map(fsx::metadata::allocated_size)
-                                    .unwrap_or(0)
-                            }
-                        })
+                        sort_cached_tree_keys(&mut entries, limit, sort.order, entry_size)
                     }
                     TreeSortField::Time => {
-                        sort_cached_tree_keys(&mut entries, limit, sort.descending, |entry| {
+                        sort_cached_tree_keys(&mut entries, limit, sort.order, |entry| {
                             entry
                                 .metadata
                                 .as_ref()
@@ -1691,7 +1675,7 @@ fn build_tree_from_cache(
                         })
                     }
                     TreeSortField::Count => {
-                        sort_cached_tree_keys(&mut entries, limit, sort.descending, |entry| {
+                        sort_cached_tree_keys(&mut entries, limit, sort.order, |entry| {
                             if entry.file_type.is_dir() {
                                 scan.true_dir_counts
                                     .get(&entry.path)
@@ -1712,7 +1696,7 @@ fn build_tree_from_cache(
                         let primary = cmp_name(&a.name, &b.name);
                         if primary == Ordering::Equal {
                             a.path.cmp(&b.path)
-                        } else if sort.descending {
+                        } else if matches!(sort.order, TreeSortOrder::Descending) {
                             primary.reverse()
                         } else {
                             primary
@@ -1731,101 +1715,35 @@ fn build_tree_from_cache(
                 });
             }
 
-            let filtered_out_count = if args.dirs_only {
-                stubs.len().saturating_sub(entries.len())
-            } else {
-                0
-            };
-            let omitted_dirs_from_trunc = entries
-                .iter()
-                .skip(limit)
-                .filter(|stub| stub.file_type.is_dir())
-                .count();
-            let omitted_files_from_trunc = entries
-                .iter()
-                .skip(limit)
-                .filter(|stub| !stub.file_type.is_dir())
-                .count();
-            node.total_children_count = if args.dirs_only {
-                entries.len()
-            } else {
-                entries.len().saturating_add(filtered_out_count)
-            };
-            node.omitted_dirs_count = omitted_dirs_from_trunc;
-            node.omitted_files_count = if args.dirs_only {
-                0
-            } else {
-                omitted_files_from_trunc.saturating_add(filtered_out_count)
-            };
-            node.omitted_size = if args.sizes {
-                let truncated_size: u64 = entries
-                    .iter()
-                    .skip(limit)
-                    .map(|stub| {
-                        if stub.file_type.is_dir() {
-                            scan.true_sizes.get(&stub.path).copied().unwrap_or(0)
-                        } else {
-                            stub.metadata
-                                .as_ref()
-                                .map(fsx::metadata::allocated_size)
-                                .unwrap_or(0)
-                        }
-                    })
-                    .sum();
-                let filtered_size: u64 = if args.dirs_only {
-                    0
+            node.total_children_count = entries.len();
+            // Only the suffix was omitted. Entries filtered by -d and the
+            // displayed prefix must not contribute to the summary.
+            for stub in &entries[limit..] {
+                let dir = stub.file_type.is_dir();
+                if dir {
+                    node.omitted_dirs_count += 1;
                 } else {
-                    stubs
-                        .iter()
-                        .filter(|stub| !stub.file_type.is_dir())
-                        .map(|stub| {
-                            stub.metadata
-                                .as_ref()
-                                .map(fsx::metadata::allocated_size)
-                                .unwrap_or(0)
-                        })
-                        .sum()
-                };
-                truncated_size.saturating_add(filtered_size)
-            } else {
-                0
-            };
-            node.omitted_recursive_dir_count = if args.counts {
-                entries
-                    .iter()
-                    .skip(limit)
-                    .map(|stub| {
-                        if stub.file_type.is_dir() {
-                            scan.true_dir_counts
-                                .get(&stub.path)
-                                .copied()
-                                .unwrap_or(0)
-                                .saturating_add(1)
-                        } else {
-                            0
-                        }
-                    })
-                    .sum()
-            } else {
-                0
-            };
-            node.omitted_recursive_file_count = if args.counts {
-                let truncated_files: u64 = entries
-                    .iter()
-                    .skip(limit)
-                    .map(|stub| {
-                        if stub.file_type.is_dir() {
-                            scan.true_file_counts.get(&stub.path).copied().unwrap_or(0)
-                        } else {
-                            1
-                        }
-                    })
-                    .sum();
-                let filtered_files: u64 = 0;
-                truncated_files.saturating_add(filtered_files)
-            } else {
-                0
-            };
+                    node.omitted_files_count += 1;
+                }
+                if args.sizes {
+                    node.omitted_size = node.omitted_size.saturating_add(entry_size(stub));
+                }
+                if args.counts {
+                    if dir {
+                        let dirs = scan.true_dir_counts.get(&stub.path).copied().unwrap_or(0);
+                        let files = scan.true_file_counts.get(&stub.path).copied().unwrap_or(0);
+                        node.omitted_recursive_dir_count = node
+                            .omitted_recursive_dir_count
+                            .saturating_add(dirs)
+                            .saturating_add(1);
+                        node.omitted_recursive_file_count =
+                            node.omitted_recursive_file_count.saturating_add(files);
+                    } else {
+                        node.omitted_recursive_file_count =
+                            node.omitted_recursive_file_count.saturating_add(1);
+                    }
+                }
+            }
 
             for stub in entries.into_iter().take(limit) {
                 if let Some(child_node) = build_tree_from_cache(
@@ -1878,20 +1796,7 @@ fn print_node(
         let is_last = i == child_count - 1 && total_count <= child_count;
 
         if args.sizes {
-            let display_size = child.true_size;
-            let size_str = format_size(display_size);
-            if use_colors {
-                write!(
-                    out,
-                    "{}{:>width$}{} ",
-                    "\x1b[1;36m",
-                    size_str,
-                    "\x1b[0m",
-                    width = SIZE_COL_WIDTH
-                )?;
-            } else {
-                write!(out, "{:>width$} ", size_str, width = SIZE_COL_WIDTH)?;
-            }
+            write_size(out, child.true_size, use_colors)?;
         }
 
         if args.times {
@@ -2036,23 +1941,23 @@ fn print_node(
     }
 
     if total_count > child_count && !args.hide_more_count {
+        let (dim, reset) = if use_colors {
+            ("\x1b[2m", "\x1b[0m")
+        } else {
+            ("", "")
+        };
         if args.sizes {
-            let omitted_size_str = format_size(node.omitted_size);
-            if use_colors {
-                write!(
-                    out,
-                    "{}{:>width$}{} ",
-                    "\x1b[1;36m",
-                    omitted_size_str,
-                    "\x1b[0m",
-                    width = SIZE_COL_WIDTH
-                )?;
-            } else {
-                write!(out, "{:>width$} ", omitted_size_str, width = SIZE_COL_WIDTH)?;
-            }
+            let label = fsx::format_size_compact(node.omitted_size);
+            let field = fsx::terminal::size_field(&label, node.omitted_size, use_colors).dimmed();
+            write!(out, "{field:>SIZE_COL_WIDTH$} ")?;
         }
         if args.times {
             write!(out, "{:>16} ", "")?;
+        }
+        // The size field resets itself. Keep other dim metadata separate
+        // from the unstyled tree guides and branch connector.
+        if args.counts || use_git {
+            write!(out, "{dim}")?;
         }
         if args.counts {
             write_recursive_count_pair(
@@ -2060,11 +1965,14 @@ fn print_node(
                 node.omitted_recursive_dir_count,
                 node.omitted_recursive_file_count,
                 count_layout,
-                use_colors,
+                false,
             )?;
         }
         if use_git {
             write_git_status(out, None)?;
+        }
+        if args.counts || use_git {
+            write!(out, "{reset}")?;
         }
         for &last in prefixes {
             if last {
@@ -2090,10 +1998,11 @@ fn print_node(
             };
             omitted_parts.push(format!("{} more {}", node.omitted_files_count, suffix));
         }
+        write!(out, "└── {dim}... and ")?;
         if omitted_parts.is_empty() {
-            writeln!(out, "└── ... and {} more", total_count - child_count)?;
+            writeln!(out, "{} more{reset}", total_count - child_count)?;
         } else {
-            writeln!(out, "└── ... and {}", omitted_parts.join(" "))?;
+            writeln!(out, "{}{reset}", omitted_parts.join(" "))?;
         }
     }
     Ok(())
@@ -2162,7 +2071,7 @@ mod tests {
     fn reverse_render_preserves_ansi_links_and_newline_contract() {
         let text = ".\n├── \x1b[31mred\x1b[0m\n└── \x1b]8;;file:///tmp/b\x1b\\b\x1b]8;;\x1b\\\n";
         let expected =
-            "┌── \x1b]8;;file:///tmp/b\x1b\\b\x1b]8;;\x1b\\\n├── \x1b[31mred\x1b[0m\n·\n";
+            "┌── \x1b]8;;file:///tmp/b\x1b\\b\x1b]8;;\x1b\\\n├── \x1b[31mred\x1b[0m\n.\n";
         assert_eq!(
             reverse_rendered_output(text.as_bytes()),
             expected.as_bytes()
@@ -2199,7 +2108,7 @@ mod tests {
         let lines: Vec<&str> = reversed.lines().collect();
         assert_eq!(lines.first(), Some(&"┌── last"));
         assert_eq!(lines.get(1), Some(&"│   ┌── child2"));
-        assert_eq!(lines.last(), Some(&"·"));
+        assert_eq!(lines.last(), Some(&"."));
     }
 
     #[test]
@@ -2323,7 +2232,7 @@ mod tests {
     }
 
     #[test]
-    fn shallow_reductions_count_shared_links_independently_at_both_visible_depths() {
+    fn shallow_reductions_respect_hardlink_policy_at_both_visible_depths() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let top = root.join("top");
@@ -2336,17 +2245,28 @@ mod tests {
         std::fs::hard_link(&original, left.join("second-name")).unwrap();
         std::fs::hard_link(&original, right.join("third-name")).unwrap();
         let file_bytes = allocated(&original);
-        let top_bytes = allocated(&top) + allocated(&left) + allocated(&right) + file_bytes;
+        let dir_bytes = allocated(&top) + allocated(&left) + allocated(&right);
         let mut args = shallow_size_args(root);
-        args.max_depth = 2;
-        for threads in [1, 4] {
-            args.threads = Some(threads);
-            let scan = perform_shallow_size_scan(root, &args, true, false, None);
-            assert_eq!(scan.errors, 0);
-            assert_eq!(scan.true_sizes[root], allocated(root) + top_bytes);
-            assert_eq!(scan.true_sizes[&top], top_bytes);
-            assert_eq!(scan.true_sizes[&left], allocated(&left) + file_bytes);
-            assert_eq!(scan.true_sizes[&right], allocated(&right) + file_bytes);
+        for (no_dedupe, top_links, left_links) in [(false, 1, 1), (true, 3, 2)] {
+            args.no_dedupe_hardlinks = no_dedupe;
+            let top_bytes = dir_bytes + top_links * file_bytes;
+            for depth in [1, 2] {
+                args.max_depth = depth;
+                for threads in [1, 4] {
+                    args.threads = Some(threads);
+                    let scan = perform_shallow_size_scan(root, &args, true, false, None);
+                    assert_eq!(scan.errors, 0);
+                    assert_eq!(scan.true_sizes[root], allocated(root) + top_bytes);
+                    assert_eq!(scan.true_sizes[&top], top_bytes);
+                    if depth == 2 {
+                        assert_eq!(
+                            scan.true_sizes[&left],
+                            allocated(&left) + left_links * file_bytes
+                        );
+                        assert_eq!(scan.true_sizes[&right], allocated(&right) + file_bytes);
+                    }
+                }
+            }
         }
     }
 
