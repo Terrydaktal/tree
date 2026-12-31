@@ -3,11 +3,13 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
 try:
     from .harness import (
+        BINARIES,
         Fixture,
         osc8_links,
         output_lines,
@@ -19,6 +21,7 @@ try:
     )
 except ImportError:  # unittest discover -s tests/output_contract
     from harness import (  # type: ignore
+        BINARIES,
         Fixture,
         osc8_links,
         output_lines,
@@ -209,6 +212,42 @@ class TreeOutputContractTests(unittest.TestCase):
                     root_row = output_lines(result)[-1 if reverse else 0]
                     self.assertEqual(root_row.split()[-1], ".", result.plain)
 
+    def test_reverse_preserves_branch_names_and_publishes_in_order(self) -> None:
+        root = self.fixture.mkdir("branches")
+        names = ["a ├── b └── c", "z"]
+        for n, name in enumerate(names, 1):
+            (root / name).write_bytes(os.urandom(n * 65536))
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="fzf-history-") as private:
+            env = {"USER": Path(private).name.removeprefix("fzf-history-"), "FISH_PID": "123"}
+            result = run_tool("tree", ["-aS", "--cache-raw", root], env=env)
+            self.assertEqual(result.returncode, 0, result.plain)
+            self.assertIn("┌── " + names[0], result.stdout)
+            cache = Path(private) / "universal-last-files-123"
+            self.assertEqual(cache.read_text().splitlines(), [str(root / n) for n in names])
+            if Path("/dev/full").exists():
+                with open("/dev/full", "wb") as full:
+                    proc = subprocess.run(
+                        [BINARIES["tree"](), "-aSr", "--cache-raw", root],
+                        env={**os.environ, **env, "FSX_INDEX_DB": str(root / "missing.sqlite")},
+                        stdout=full, stderr=subprocess.PIPE, timeout=5,
+                    )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(b"failed to write", proc.stderr)
+                self.assertEqual(cache.read_text().splitlines(), [str(root / n) for n in names])
+
+    def test_omitted_links_count_once_unless_disabled(self) -> None:
+        bucket = self.fixture.mkdir("links/bucket")
+        first = bucket / "linked"
+        first.write_bytes(os.urandom(65536))
+        for n in range(3):
+            os.link(first, bucket / str(n))
+        (bucket / "big").write_bytes(os.urandom(262144))
+        for flags, multiplier in [("-aS", 1), ("-aSH", 4)]:
+            result = run_tool("tree", [flags, "-T1", "-L2", bucket.parent])
+            self.assertEqual(result.returncode, 0, result.plain)
+            row, = (r for r in output_lines(result) if "4 more files" in r)
+            self.assertEqual(row.split()[0], f"{first.stat().st_blocks * multiplier / 2:.1f}K")
+
     def test_truncated_sizes_keep_largest_and_sum_only_omitted_entries(self) -> None:
         root = self.fixture.mkdir("sizes/bucket").parent
         bucket = root / "bucket"
@@ -301,6 +340,25 @@ class TreeOutputContractTests(unittest.TestCase):
         )
         self.assertTrue(missing.stderr or missing.stdout)
 
+    def test_follow_links_preserves_root_and_distinct_descendants(self) -> None:
+        root = self.fixture.mkdir("ordinary")
+        self.fixture.write("ordinary/level/nested/item", "test")
+        self.fixture.write("ordinary/other", "other")
+        for depth in (1, 2, 4):
+            for flags in ("-a", "-aS", "-aSc", "-ac"):
+                args = [flags, "-L", str(depth), "--color=never", "--hyperlink=never", root]
+                with self.subTest(depth=depth, flags=flags):
+                    expected = run_tool("tree", args)
+                    actual = run_tool("tree", ["-f", *args])
+                    self.assertEqual(expected.returncode, 0, expected.plain)
+                    self.assertIn("other", expected.stdout)
+                    self.assertEqual(actual.returncode, 0, actual.plain)
+                    self.assertEqual(actual.stdout, expected.stdout)
+        self.fixture.symlink("ordinary/level/nested/loop", "../..")
+        loop = run_tool("tree", ["-afSc", "-L", "8", root])
+        self.assertEqual(loop.returncode, 0, loop.plain)
+        self.assertEqual(loop.stdout.count("item"), 1, loop.stdout)
+
     def test_boolean_option_matrix_is_exhaustive_for_scan_policy_flags(self) -> None:
         """Every valid combination of Tree's scan/display policy toggles runs."""
 
@@ -314,6 +372,10 @@ class TreeOutputContractTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.plain)
                 self.assertNotIn("panic", result.plain.lower())
+                self.assertIn("empty", result.stdout)
+                if "-f" in selected and "-d" not in selected:
+                    self.assertIn("dangling", result.stdout)
+                self.assertEqual("run.sh" in result.stdout, "-d" not in selected)
 
 
 if __name__ == "__main__":

@@ -1,12 +1,21 @@
+mod aggregation;
 #[path = "../build-support/app_version_runtime.rs"]
 mod app_version_runtime;
+mod build;
+mod git;
 mod physical;
+mod render;
+mod scan;
+#[cfg(test)]
+mod tests;
+use build::{BuildContext, build_tree_from_cache, tree_sort};
+use git::{build_gitignore_matcher, load_git_statuses, write_git_status};
+use render::{TreeStyle, print_node};
+use scan::perform_unified_scan;
 
 use chrono::{DateTime, Datelike, Local};
 use clap::{Parser, ValueEnum};
-use dashmap::{DashMap, DashSet};
 use is_terminal::IsTerminal;
-use jwalk::WalkDir;
 use lscolors::LsColors;
 use rustc_hash::FxBuildHasher;
 use std::cmp::Ordering;
@@ -16,7 +25,6 @@ use std::fs::Metadata;
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 
 #[cfg(all(not(target_env = "msvc"), feature = "jemalloc"))]
@@ -24,7 +32,11 @@ use std::sync::{Arc, OnceLock};
 static GLOBAL: jemallocator::Jemalloc = jemallocator::Jemalloc;
 
 #[derive(Parser, Debug)]
-#[command(author, version, about = "A modern tree clone in Rust using jwalk")]
+#[command(
+    author,
+    version,
+    about = "Display a directory tree with optional recursive sizes and counts"
+)]
 struct Args {
     /// Print machine-readable build identity and exit
     #[arg(long)]
@@ -130,7 +142,7 @@ struct Args {
     #[arg(long, num_args = 2, value_names = ["FIELD", "ORDER"], overrides_with = "sort")]
     sort: Option<Vec<String>>,
 
-    /// Scan workers (default: 1 on rotational disks, otherwise up to 8)
+    /// Scan workers (default: 1 on rotational disks, up to 8 on SSD, 16 on NVMe)
     #[arg(short = 'j', long, overrides_with = "threads")]
     threads: Option<usize>,
 }
@@ -296,6 +308,7 @@ struct Node {
     children: Vec<Node>,
     total_children_count: usize,
     omitted_size: u64,
+    omitted_nonadditive: bool,
     omitted_recursive_dir_count: u64,
     omitted_recursive_file_count: u64,
     omitted_dirs_count: usize,
@@ -305,7 +318,7 @@ struct Node {
     true_size: u64,
     recursive_dir_count: u64,
     recursive_file_count: u64,
-    git_status: Option<String>,
+    git_status: Option<fsx::git::Symbols>,
 }
 
 #[derive(Clone)]
@@ -318,18 +331,24 @@ struct EntryStub {
 }
 
 struct ScanResult {
-    dir_children: Arc<DashMap<PathBuf, Vec<EntryStub>, FxBuildHasher>>,
-    true_sizes: HashMap<PathBuf, u64, FxBuildHasher>,
-    true_dir_counts: HashMap<PathBuf, u64, FxBuildHasher>,
-    true_file_counts: HashMap<PathBuf, u64, FxBuildHasher>,
-    git_statuses: HashMap<PathBuf, String, FxBuildHasher>,
+    dir_children: HashMap<PathBuf, Vec<EntryStub>>,
+    totals: HashMap<PathBuf, fsx::scan::Aggregate>,
+    git_statuses: HashMap<PathBuf, fsx::git::Symbols, FxBuildHasher>,
     errors: u64,
     overflowed: bool,
 }
 
-type VisibleInodeSets = Arc<DashMap<PathBuf, Arc<DashSet<(u64, u64)>>>>;
-
-const GIT_COL_WIDTH: usize = 2;
+impl ScanResult {
+    fn from_listing(listing: fsx::scan::DirectoryListing<EntryStub>, errors: u64) -> Self {
+        Self {
+            dir_children: listing.children,
+            overflowed: listing.totals.values().any(|total| total.overflowed),
+            totals: listing.totals,
+            git_statuses: HashMap::default(),
+            errors,
+        }
+    }
+}
 
 fn sort_requires_metadata(sort: &Option<Vec<String>>) -> bool {
     sort.as_ref()
@@ -371,213 +390,15 @@ fn validate_sort(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-fn find_git_root(start: &Path) -> Option<PathBuf> {
-    start.ancestors().find_map(|ancestor| {
-        let git_path = ancestor.join(".git");
-        if git_path.exists() {
-            Some(ancestor.to_path_buf())
-        } else {
-            None
-        }
-    })
-}
-
-fn build_gitignore_matcher(root: &Path, enabled: bool) -> Option<Arc<fsx::ignore::IgnoreMatcher>> {
-    if !enabled {
-        return None;
+/// Branches are oriented when rendering the tree, never by parsing a filename
+/// or an OSC hyperlink. Reverse complete rows without allocating a second buffer.
+fn reverse_rendered_output(output: &mut [u8]) {
+    let len = output.len() - usize::from(output.ends_with(b"\n"));
+    let content = &mut output[..len];
+    content.reverse();
+    for row in content.split_mut(|b| *b == b'\n') {
+        row.reverse();
     }
-    let matcher_root = find_git_root(root).unwrap_or_else(|| root.to_path_buf());
-    fsx::ignore::IgnoreMatcher::from_root(&matcher_root).map(Arc::new)
-}
-
-fn is_gitignored(matcher: &fsx::ignore::IgnoreMatcher, path: &Path, is_dir: bool) -> bool {
-    matcher.is_ignored(path, is_dir)
-}
-
-fn git_status_rank(ch: char) -> u8 {
-    match ch {
-        'U' => 9,
-        'A' => 8,
-        'R' => 7,
-        'C' => 6,
-        'D' => 5,
-        'M' => 4,
-        'T' => 3,
-        'N' | '?' => 2,
-        'I' => 1,
-        _ => 0,
-    }
-}
-
-fn normalize_git_status(raw: &str) -> String {
-    let pair = fsx::git::parse_status_pair(raw);
-    format!(
-        "{}{}",
-        fsx::git::display_status_symbol(pair.staged),
-        fsx::git::display_status_symbol(pair.worktree)
-    )
-}
-
-fn merge_git_status(a: Option<&str>, b: Option<&str>) -> Option<String> {
-    let a_chars = a.map(|s| {
-        let mut it = s.chars();
-        (it.next().unwrap_or('-'), it.next().unwrap_or('-'))
-    });
-    let b_chars = b.map(|s| {
-        let mut it = s.chars();
-        (it.next().unwrap_or('-'), it.next().unwrap_or('-'))
-    });
-
-    let pick = |lhs: char, rhs: char| {
-        if git_status_rank(rhs) > git_status_rank(lhs) {
-            rhs
-        } else {
-            lhs
-        }
-    };
-
-    match (a_chars, b_chars) {
-        (None, None) => Some("--".to_string()),
-        (Some((ax, ay)), None) => Some(format!("{}{}", ax, ay)),
-        (None, Some((bx, by))) => Some(format!("{}{}", bx, by)),
-        (Some((ax, ay)), Some((bx, by))) => Some(format!("{}{}", pick(ax, bx), pick(ay, by))),
-    }
-}
-
-fn load_git_statuses(root: &Path, enabled: bool) -> HashMap<PathBuf, String, FxBuildHasher> {
-    let mut statuses = HashMap::with_hasher(FxBuildHasher::default());
-    if !enabled {
-        return statuses;
-    }
-    let Some(git_root) = find_git_root(root) else {
-        return statuses;
-    };
-
-    let git_statuses = match fsx::git::status_map(&git_root) {
-        Ok(statuses) => statuses,
-        Err(_) => return statuses,
-    };
-    for (abs_path, raw_status) in git_statuses {
-        if abs_path == root || abs_path.starts_with(root) {
-            let status = normalize_git_status(&raw_status);
-            let mut current = abs_path;
-            loop {
-                statuses
-                    .entry(current.clone())
-                    .and_modify(|existing| {
-                        *existing = merge_git_status(Some(existing), Some(&status))
-                            .unwrap_or_else(|| status.clone())
-                    })
-                    .or_insert_with(|| status.clone());
-                if current == root || !current.pop() {
-                    break;
-                }
-            }
-        }
-    }
-
-    statuses
-}
-
-fn write_git_status(out: &mut dyn Write, status: Option<&str>) -> io::Result<()> {
-    let display = status.unwrap_or("--");
-    write!(out, "{:width$} ", display, width = GIT_COL_WIDTH)
-}
-
-fn strip_ansi(line: &str) -> String {
-    let bytes = line.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len());
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if bytes[index] == 0x1b && index + 1 < bytes.len() {
-            if bytes[index + 1] == b'[' {
-                index += 2;
-                while index < bytes.len() {
-                    let byte = bytes[index];
-                    index += 1;
-                    if byte.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-                continue;
-            }
-            if bytes[index + 1] == b']' {
-                index += 2;
-                while index < bytes.len() {
-                    if bytes[index] == 0x07 {
-                        index += 1;
-                        break;
-                    }
-                    if bytes[index] == 0x1b && index + 1 < bytes.len() && bytes[index + 1] == b'\\'
-                    {
-                        index += 2;
-                        break;
-                    }
-                    index += 1;
-                }
-                continue;
-            }
-        }
-        output.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&output).into_owned()
-}
-
-fn reverse_rendered_output(output: &[u8]) -> Vec<u8> {
-    let text = String::from_utf8_lossy(output);
-    let had_newline = text.ends_with('\n');
-    let lines: Vec<&str> = text.lines().collect();
-    let connector_index = |line: &str| {
-        line.find("├── ")
-            .or_else(|| line.find("└── "))
-            .or_else(|| line.find("┌── "))
-    };
-    // Only the connector column survives ANSI stripping. Keep borrowed rows
-    // and these small keys, rather than two owned copies of every output row.
-    let columns: Vec<Option<usize>> = lines
-        .iter()
-        .map(|line| {
-            let plain = strip_ansi(line);
-            connector_index(&plain).map(|index| plain[..index].chars().count())
-        })
-        .collect();
-    let base_column = columns.iter().flatten().copied().min().unwrap_or(0);
-    let set_connector = |line: &mut String, connector: &str| {
-        if let Some(index) = connector_index(line) {
-            line.replace_range(index..index + "├── ".len(), connector);
-        }
-    };
-    let mut result = Vec::with_capacity(output.len());
-    let mut row = String::new();
-    let mut top_level_position = 0usize;
-    for index in (0..lines.len()).rev() {
-        row.clear();
-        row.push_str(lines[index]);
-        if row.contains("└── ") {
-            set_connector(&mut row, "┌── ");
-        }
-        let depth = columns[index].map(|column| column.saturating_sub(base_column) / 4);
-        if depth == Some(0) {
-            set_connector(
-                &mut row,
-                if top_level_position == 0 {
-                    "┌── "
-                } else {
-                    "├── "
-                },
-            );
-            top_level_position += 1;
-        }
-        result.extend_from_slice(row.as_bytes());
-        if index != 0 {
-            result.push(b'\n');
-        }
-    }
-    if had_newline {
-        result.push(b'\n');
-    }
-    result
 }
 
 fn recursive_scan_error(errors: u64) -> String {
@@ -585,57 +406,6 @@ fn recursive_scan_error(errors: u64) -> String {
         "tree: recursive scan incomplete: {errors} unreadable entr{}",
         if errors == 1 { "y" } else { "ies" }
     )
-}
-
-fn use_shallow_size_fast_path(args: &Args) -> bool {
-    args.sizes && !args.counts && !args.times && (args.max_depth == 1 || args.max_depth == 2)
-}
-
-fn shallow_visible_ancestors(
-    root: &Path,
-    current_path: &Path,
-    depth: usize,
-    max_depth: usize,
-) -> (Option<PathBuf>, Option<PathBuf>) {
-    if depth == 0 {
-        return (None, None);
-    }
-    if depth == 1 {
-        return (Some(current_path.to_path_buf()), None);
-    }
-
-    let rel = match current_path.strip_prefix(root) {
-        Ok(rel) => rel,
-        Err(_) => return (None, None),
-    };
-    let mut comps = rel.components();
-    let first = comps.next().map(|c| c.as_os_str().to_os_string());
-    let second = comps.next().map(|c| c.as_os_str().to_os_string());
-
-    let depth1 = first.as_ref().map(|component| root.join(component));
-    let depth2 = if max_depth >= 2 {
-        if depth == 2 {
-            Some(current_path.to_path_buf())
-        } else {
-            match (first.as_ref(), second.as_ref()) {
-                (Some(first), Some(second)) => Some(root.join(first).join(second)),
-                _ => None,
-            }
-        }
-    } else {
-        None
-    };
-
-    (depth1, depth2)
-}
-
-fn scan_parallelism(root: &Path, threads: Option<usize>) -> jwalk::Parallelism {
-    let workers = threads.unwrap_or_else(|| fsx::storage::for_path(root).scan_threads(8));
-    if workers == 1 {
-        jwalk::Parallelism::Serial
-    } else {
-        jwalk::Parallelism::RayonNewPool(workers)
-    }
 }
 
 fn parse_args_with_depth_shorthand() -> Args {
@@ -767,21 +537,12 @@ fn main() {
         .canonicalize()
         .unwrap_or_else(|_| root_path.clone());
     let need_metadata = scan_metadata_required(&args);
-    let use_shallow_size_path = use_shallow_size_fast_path(&args);
     let gitignore_matcher = build_gitignore_matcher(&root_abs, args.ignore);
     let use_git = args.git && !args.no_git;
 
     // PHASE 1: Scan
     let scan = if let Some(scan) = physical::scan(&root_abs, &args, show_all, no_expand_git) {
         scan
-    } else if use_shallow_size_path {
-        perform_shallow_size_scan(
-            &root_abs,
-            &args,
-            show_all,
-            no_expand_git,
-            gitignore_matcher.as_ref().map(Arc::clone),
-        )
     } else {
         // `-L` caps scan depth unless recursive aggregates are requested.
         let mut scan_max_depth = if args.sizes || args.counts {
@@ -789,14 +550,13 @@ fn main() {
         } else {
             args.max_depth
         };
-        if no_expand_git {
-            if root_abs
+        if no_expand_git
+            && root_abs
                 .file_name()
                 .map(|name| name == ".git")
                 .unwrap_or(false)
-            {
-                scan_max_depth = 0;
-            }
+        {
+            scan_max_depth = 0;
         }
         perform_unified_scan(
             &root_abs,
@@ -835,17 +595,19 @@ fn main() {
     // Select the largest entries before flipping, so -r changes only the
     // layout, not which entries survive truncation. Explicit sorts opt out.
     let implicit_size_sort =
-        args.sort.is_none() && sort.is_some_and(|s| matches!(s.field, TreeSortField::Size));
+        args.sort.is_none() && sort.is_some_and(|s| matches!(s.field, build::TreeSortField::Size));
     let root_node = build_tree_from_cache(
         &root_abs,
         root_metadata,
         root_file_type,
         None,
         0,
-        &args,
-        &scan,
-        no_expand_git,
-        sort,
+        &BuildContext {
+            args: &args,
+            scan: &scan,
+            no_expand_git,
+            sort,
+        },
     );
     let scan_errors = scan.errors;
     // Nodes own all render facts. Release the duplicate paths, metadata and
@@ -898,10 +660,7 @@ fn main() {
             write!(out, "{:width$}", "", width = count_layout.pair_width() + 1)?;
         }
         if use_git {
-            write_git_status(
-                &mut out,
-                root_node.as_ref().and_then(|n| n.git_status.as_deref()),
-            )?;
+            write_git_status(&mut out, root_node.as_ref().and_then(|n| n.git_status))?;
         }
         if args.sizes {
             let root_size = root_node.as_ref().map(|n| n.true_size).unwrap_or(0);
@@ -917,52 +676,54 @@ fn main() {
             return;
         }
         eprintln!("failed to render output: {}", err);
+        std::process::exit(1);
     }
 
-    if let Some(root_node) = root_node {
-        if let Err(err) = print_node(
+    let reverse = args.reverse ^ implicit_size_sort;
+    if let Some(root_node) = root_node
+        && let Err(err) = print_node(
             &mut out,
             &root_node,
-            0,
-            &Vec::new(),
-            &args,
-            &lscolors,
-            use_hyperlinks,
-            use_colors,
-            use_git,
+            &mut Vec::new(),
+            &TreeStyle {
+                reverse,
+                args: &args,
+                lscolors: &lscolors,
+                use_hyperlinks,
+                use_colors,
+                use_git,
+                count_layout,
+            },
             &mut hyperlink_cache,
-            count_layout,
             &mut shown_dir_paths,
             &mut shown_file_paths,
-        ) {
-            if err.kind() == io::ErrorKind::BrokenPipe {
-                return;
-            }
-            eprintln!("failed to render output: {}", err);
+        )
+    {
+        if err.kind() == io::ErrorKind::BrokenPipe {
+            return;
         }
-
-        if args.cache_raw {
-            if let Err(err) = write_cache_raw_paths(&shown_dir_paths, &shown_file_paths) {
-                eprintln!("failed to write --cache-raw file: {}", err);
-            }
-        }
-    } else if args.cache_raw {
-        if let Err(err) = write_cache_raw_paths(&shown_dir_paths, &shown_file_paths) {
-            eprintln!("failed to write --cache-raw file: {}", err);
-        }
+        eprintln!("failed to render output: {}", err);
+        std::process::exit(1);
     }
-
-    let rendered = if args.reverse ^ implicit_size_sort {
-        reverse_rendered_output(&out)
-    } else {
-        out
-    };
-    let write_result = io::stdout().lock().write_all(&rendered);
-    if let Err(err) = write_result {
+    if reverse {
+        reverse_rendered_output(&mut out);
+        shown_dir_paths.reverse();
+        shown_file_paths.reverse();
+    }
+    let mut stdout = io::stdout().lock();
+    if let Err(err) = stdout.write_all(&out).and_then(|()| stdout.flush()) {
         if err.kind() == io::ErrorKind::BrokenPipe {
             return;
         }
         eprintln!("failed to write output: {}", err);
+        std::process::exit(1);
+    }
+    if args.cache_raw
+        && scan_errors == 0
+        && let Err(err) = write_cache_raw_paths(&shown_dir_paths, &shown_file_paths)
+    {
+        eprintln!("failed to write --cache-raw file: {}", err);
+        std::process::exit(1);
     }
     if scan_errors != 0 {
         // Preserve the usable portion of a recursive listing. A true-size walk
@@ -971,1339 +732,5 @@ fn main() {
         // after rendering, like Twig, while retaining a failing exit status.
         eprintln!("{}", recursive_scan_error(scan_errors));
         std::process::exit(1);
-    }
-}
-
-fn perform_shallow_size_scan(
-    root: &Path,
-    args: &Args,
-    show_all: bool,
-    no_expand_git: bool,
-    gitignore_matcher: Option<Arc<fsx::ignore::IgnoreMatcher>>,
-) -> ScanResult {
-    let dir_children = Arc::new(DashMap::with_hasher(FxBuildHasher::default()));
-    let true_sizes = Arc::new(DashMap::with_hasher(FxBuildHasher::default()));
-    let dedup = (!args.no_dedupe_hardlinks).then(|| {
-        let root_inodes = Arc::new(DashSet::with_hasher(FxBuildHasher::default()));
-        let visible_inodes: VisibleInodeSets = Arc::new(DashMap::new());
-        (root_inodes, visible_inodes)
-    });
-    let seen_dir_inodes = if args.follow_links {
-        Some(Arc::new(DashSet::with_hasher(FxBuildHasher::default())))
-    } else {
-        None
-    };
-    let scan_errors = Arc::new(AtomicU64::new(0));
-    let aggregate_overflow = Arc::new(AtomicBool::new(false));
-    if args.follow_links {
-        if let (Some(seen), Ok(metadata)) = (seen_dir_inodes.as_ref(), root.symlink_metadata()) {
-            seen.insert((metadata.dev(), metadata.ino()));
-        }
-    }
-    let aggregate_requested = args.sizes || args.counts;
-    if let Ok(root_meta) = root.symlink_metadata() {
-        true_sizes.insert(
-            root.to_path_buf(),
-            fsx::metadata::allocated_size(&root_meta),
-        );
-    }
-
-    let dc = Arc::clone(&dir_children);
-    let ts = Arc::clone(&true_sizes);
-    let sdi = seen_dir_inodes.as_ref().map(Arc::clone);
-    let errors = Arc::clone(&scan_errors);
-    let overflow = Arc::clone(&aggregate_overflow);
-    let follow_links = args.follow_links;
-    let render_max_depth = args.max_depth;
-    let logical_max_depth = args.max_depth;
-    let scan_root = root.to_path_buf();
-    let ignore_matcher = gitignore_matcher.as_ref().map(Arc::clone);
-    let root_scan_max_depth = if no_expand_git
-        && scan_root
-            .file_name()
-            .map(|name| name == ".git")
-            .unwrap_or(false)
-    {
-        0
-    } else {
-        usize::MAX
-    };
-
-    WalkDir::new(root)
-        .skip_hidden(!show_all)
-        .follow_links(args.follow_links)
-        .max_depth(root_scan_max_depth)
-        .parallelism(scan_parallelism(root, args.threads))
-        .process_read_dir(move |depth, path, _state, children| {
-            let depth = depth.unwrap_or(0);
-            let current_path = if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                scan_root.join(path)
-            };
-            let (visible_depth1, visible_depth2) =
-                shallow_visible_ancestors(&scan_root, &current_path, depth, logical_max_depth);
-
-            // The root inode is seeded once before the walk. Renderable
-            // directory inodes are seeded at their own callback; deeper
-            // directories still contribute through their visible ancestors.
-            if depth > 0 && depth <= logical_max_depth {
-                if let Ok(metadata) = current_path.symlink_metadata() {
-                    let mut slot = ts.entry(current_path.clone()).or_insert(0);
-                    if fsx::overflow::checked_add_u64(
-                        &mut slot,
-                        fsx::metadata::allocated_size(&metadata),
-                    ) {
-                        overflow.store(true, AtomicOrdering::Relaxed);
-                    }
-                }
-            }
-
-            let should_cache_children = depth < render_max_depth;
-            let mut stubs = if should_cache_children {
-                Some(Vec::with_capacity(children.len()))
-            } else {
-                None
-            };
-
-            // All entries of one directory contribute to the same three
-            // scopes. Merge once per scope, not under a shared lock per file.
-            let mut deltas = [0_u64; 3];
-            let mut local_overflow = false;
-            for entry in children.iter_mut() {
-                let entry_res = match entry.as_mut() {
-                    Ok(entry_res) => entry_res,
-                    Err(_) => {
-                        errors.fetch_add(1, AtomicOrdering::Relaxed);
-                        continue;
-                    }
-                };
-                let entry_path = current_path.join(&entry_res.file_name);
-                if let Some(ref matcher) = ignore_matcher {
-                    let ignored = is_gitignored(matcher, &entry_path, entry_res.file_type.is_dir());
-                    if ignored {
-                        entry_res.read_children_path = None;
-                        continue;
-                    }
-                }
-
-                if no_expand_git
-                    && !aggregate_requested
-                    && entry_res.file_type.is_dir()
-                    && entry_res.file_name.to_string_lossy() == ".git"
-                {
-                    entry_res.read_children_path = None;
-                }
-
-                let metadata = entry_res.metadata().ok();
-
-                if follow_links && entry_res.file_type.is_dir() {
-                    if let Some(ref md) = metadata {
-                        if let Some(ref sdi_map) = sdi {
-                            if !sdi_map.insert((md.dev(), md.ino())) {
-                                entry_res.read_children_path = None;
-                            }
-                        }
-                    }
-                }
-
-                if let Some(ref md) = metadata {
-                    let hardlink = dedup
-                        .as_ref()
-                        .filter(|_| !entry_res.file_type.is_dir() && md.nlink() > 1);
-                    let include = |ancestor: Option<&PathBuf>| {
-                        let Some((root_inodes, visible_inodes)) = hardlink else {
-                            return true;
-                        };
-                        let inode = (md.dev(), md.ino());
-                        let Some(ancestor) = ancestor else {
-                            return root_inodes.insert(inode);
-                        };
-                        let set = visible_inodes
-                            .entry(ancestor.clone())
-                            .or_insert_with(|| Arc::new(DashSet::new()))
-                            .clone();
-                        set.insert(inode)
-                    };
-                    let contribution = fsx::metadata::allocated_size(md);
-                    if entry_path != scan_root && include(None) {
-                        local_overflow |=
-                            fsx::overflow::checked_add_u64(&mut deltas[0], contribution);
-                    }
-                    if let Some(ref depth1_path) = visible_depth1 {
-                        if include(Some(depth1_path)) {
-                            local_overflow |=
-                                fsx::overflow::checked_add_u64(&mut deltas[1], contribution);
-                        }
-                    }
-                    if let Some(ref depth2_path) = visible_depth2 {
-                        if include(Some(depth2_path)) {
-                            local_overflow |=
-                                fsx::overflow::checked_add_u64(&mut deltas[2], contribution);
-                        }
-                    }
-                }
-
-                if let Some(ref mut stubs_vec) = stubs {
-                    stubs_vec.push(EntryStub {
-                        name: entry_res.file_name.to_string_lossy().into_owned(),
-                        path: entry_path,
-                        metadata,
-                        file_type: entry_res.file_type,
-                        is_symlink: entry_res.path_is_symlink(),
-                    });
-                }
-            }
-
-            for (path, value) in [
-                Some(&scan_root),
-                visible_depth1.as_ref(),
-                visible_depth2.as_ref(),
-            ]
-            .into_iter()
-            .zip(deltas)
-            {
-                if let Some(path) = path
-                    && value != 0
-                {
-                    let mut slot = ts.entry(path.clone()).or_insert(0);
-                    local_overflow |= fsx::overflow::checked_add_u64(&mut slot, value);
-                }
-            }
-            if local_overflow {
-                overflow.store(true, AtomicOrdering::Relaxed);
-            }
-            if let Some(stubs_vec) = stubs {
-                if !stubs_vec.is_empty() {
-                    dc.insert(current_path, stubs_vec);
-                }
-            }
-        })
-        .into_iter()
-        .for_each(|result| {
-            if result
-                .as_ref()
-                .map(|entry| entry.read_children_error.is_some())
-                .unwrap_or(true)
-            {
-                scan_errors.fetch_add(1, AtomicOrdering::Relaxed);
-            }
-        });
-
-    let true_sizes = match Arc::try_unwrap(true_sizes) {
-        Ok(map) => map.into_iter().collect(),
-        Err(map) => map
-            .iter()
-            .map(|entry| (entry.key().clone(), *entry.value()))
-            .collect(),
-    };
-
-    ScanResult {
-        dir_children,
-        true_sizes,
-        true_dir_counts: HashMap::with_hasher(FxBuildHasher::default()),
-        true_file_counts: HashMap::with_hasher(FxBuildHasher::default()),
-        git_statuses: HashMap::with_hasher(FxBuildHasher::default()),
-        errors: scan_errors.load(AtomicOrdering::Relaxed),
-        overflowed: aggregate_overflow.load(AtomicOrdering::Relaxed),
-    }
-}
-
-mod aggregation;
-
-fn perform_unified_scan(
-    root: &Path,
-    args: &Args,
-    scan_max_depth: usize,
-    collect_entry_metadata: bool,
-    show_all: bool,
-    no_expand_git: bool,
-    gitignore_matcher: Option<Arc<fsx::ignore::IgnoreMatcher>>,
-) -> ScanResult {
-    let dir_children = Arc::new(DashMap::with_hasher(FxBuildHasher::default()));
-    let collect_recursive_sizes = args.sizes;
-    let dir_totals = if args.sizes || args.counts {
-        Some(Arc::new(DashMap::with_hasher(FxBuildHasher::default())))
-    } else {
-        None
-    };
-    // Hardlinks are excluded from the ordinary bottom-up sums and accumulated
-    // once per rendered ancestor instead. A single global inode set can make
-    // the root correct, but would still make one of two sibling subtrees lose
-    // the shared file according to which Rayon callback wins.
-    let hardlink_sizes = if collect_recursive_sizes && !args.no_dedupe_hardlinks {
-        Some(Arc::new(DashMap::with_hasher(FxBuildHasher::default())))
-    } else {
-        None
-    };
-    let seen_dir_inodes = if args.follow_links && collect_entry_metadata {
-        Some(Arc::new(DashSet::with_hasher(FxBuildHasher::default())))
-    } else {
-        None
-    };
-    let scan_errors = Arc::new(AtomicU64::new(0));
-    let aggregate_overflow = Arc::new(AtomicBool::new(false));
-    if args.follow_links {
-        if let (Some(seen), Ok(metadata)) = (seen_dir_inodes.as_ref(), root.symlink_metadata()) {
-            seen.insert((metadata.dev(), metadata.ino()));
-        }
-    }
-    // Only hardlink candidates enter these sets, so exact subtree accounting
-    // does not retain an inode for every ordinary file.
-    let visible_inode_sets: VisibleInodeSets = Arc::new(DashMap::new());
-
-    if let Some(totals) = &dir_totals {
-        let root_size = if args.sizes {
-            root.symlink_metadata()
-                .map(|m| fsx::metadata::allocated_size(&m))
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        totals.insert(root.to_path_buf(), [root_size, 0, 0]);
-    }
-
-    let dc = Arc::clone(&dir_children);
-    let totals = dir_totals.as_ref().map(Arc::clone);
-    let hardlinks = hardlink_sizes.as_ref().map(Arc::clone);
-    let aggregate_requested = args.sizes || args.counts;
-    let sdi = seen_dir_inodes.as_ref().map(Arc::clone);
-    let vis = Arc::clone(&visible_inode_sets);
-    let errors = Arc::clone(&scan_errors);
-    let overflow = Arc::clone(&aggregate_overflow);
-    let follow_links = args.follow_links;
-    let render_max_depth = args.max_depth;
-    let scan_root = root.to_path_buf();
-    let ignore_matcher = gitignore_matcher.as_ref().map(Arc::clone);
-    WalkDir::new(root)
-        .skip_hidden(!show_all)
-        .follow_links(args.follow_links)
-        .max_depth(scan_max_depth)
-        .parallelism(scan_parallelism(root, args.threads))
-        .process_read_dir(move |depth, path, _state, children| {
-            let depth = depth.unwrap_or(0);
-            let current_path = if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                scan_root.join(path)
-            };
-            let current_dir_size = if collect_recursive_sizes
-                && current_path != scan_root
-                && current_path.starts_with(&scan_root)
-            {
-                current_path
-                    .symlink_metadata()
-                    .map(|metadata| fsx::metadata::allocated_size(&metadata))
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            let mut local_sum = current_dir_size;
-            let mut local_file_count = 0u64;
-            let mut local_dir_count = 0u64;
-            let should_cache_children = depth < render_max_depth;
-            let mut stubs = if should_cache_children {
-                Some(Vec::with_capacity(children.len()))
-            } else {
-                None
-            };
-
-            for entry in children.iter_mut() {
-                let entry_res = match entry.as_mut() {
-                    Ok(entry_res) => entry_res,
-                    Err(_) => {
-                        errors.fetch_add(1, AtomicOrdering::Relaxed);
-                        continue;
-                    }
-                };
-                let entry_path = current_path.join(&entry_res.file_name);
-                if let Some(ref matcher) = ignore_matcher {
-                    let ignored = is_gitignored(matcher, &entry_path, entry_res.file_type.is_dir());
-                    if ignored {
-                        entry_res.read_children_path = None;
-                        continue;
-                    }
-                }
-
-                if no_expand_git
-                    && !aggregate_requested
-                    && entry_res.file_type.is_dir()
-                    && entry_res.file_name.to_string_lossy() == ".git"
-                {
-                    entry_res.read_children_path = None;
-                }
-
-                let m = if collect_entry_metadata {
-                    entry_res.metadata().ok()
-                } else {
-                    None
-                };
-
-                // Avoid re-descending into duplicate directory inodes reached via different
-                // symlink paths when --follow-links is enabled.
-                if follow_links && entry_res.file_type.is_dir() {
-                    if let Some(ref metadata) = m {
-                        if let Some(ref sdi_map) = sdi {
-                            if !sdi_map.insert((metadata.dev(), metadata.ino())) {
-                                entry_res.read_children_path = None;
-                            }
-                        }
-                    }
-                }
-
-                if let Some(ref metadata) = m {
-                    if collect_recursive_sizes {
-                        let contributes_here =
-                            !entry_res.file_type.is_dir() || entry_res.read_children_path.is_none();
-                        if contributes_here {
-                            let contribution = fsx::metadata::allocated_size(metadata);
-                            if !entry_res.file_type.is_dir()
-                                && metadata.nlink() > 1
-                                && let Some(ref hardlink_map) = hardlinks
-                            {
-                                let inode = (metadata.dev(), metadata.ino());
-                                for ancestor in current_path.ancestors() {
-                                    if ancestor != scan_root && !ancestor.starts_with(&scan_root) {
-                                        break;
-                                    }
-                                    let ancestor_depth = ancestor
-                                        .strip_prefix(&scan_root)
-                                        .map(|relative| relative.components().count())
-                                        .unwrap_or(usize::MAX);
-                                    if ancestor_depth <= render_max_depth {
-                                        let set = vis
-                                            .entry(ancestor.to_path_buf())
-                                            .or_insert_with(|| Arc::new(DashSet::new()))
-                                            .clone();
-                                        if set.insert(inode) {
-                                            let mut slot = hardlink_map
-                                                .entry(ancestor.to_path_buf())
-                                                .or_insert(0);
-                                            if fsx::overflow::checked_add_u64(
-                                                &mut slot,
-                                                contribution,
-                                            ) {
-                                                overflow.store(true, AtomicOrdering::Relaxed);
-                                            }
-                                        }
-                                    }
-                                    if ancestor == scan_root {
-                                        break;
-                                    }
-                                }
-                            } else if fsx::overflow::checked_add_u64(&mut local_sum, contribution) {
-                                overflow.store(true, AtomicOrdering::Relaxed);
-                            }
-                        }
-                    }
-                }
-                if !entry_res.file_type.is_dir() {
-                    local_file_count = local_file_count.saturating_add(1);
-                } else {
-                    local_dir_count = local_dir_count.saturating_add(1);
-                }
-
-                if let Some(ref mut stubs_vec) = stubs {
-                    stubs_vec.push(EntryStub {
-                        name: entry_res.file_name.to_string_lossy().into_owned(),
-                        path: entry_path,
-                        metadata: m,
-                        file_type: entry_res.file_type,
-                        is_symlink: entry_res.path_is_symlink(),
-                    });
-                }
-            }
-
-            if let Some(stubs_vec) = stubs {
-                if !stubs_vec.is_empty() {
-                    dc.insert(current_path.clone(), stubs_vec);
-                }
-            }
-            if let Some(ref totals) = totals {
-                // Descendants below the display depth feed the last visible
-                // ancestor directly; do not retain a path-keyed row for each.
-                let bucket = current_path
-                    .ancestors()
-                    .nth(depth.saturating_sub(render_max_depth))
-                    .unwrap_or(&scan_root)
-                    .to_path_buf();
-                let mut slots = totals.entry(bucket).or_insert([0u64; 3]);
-                for (slot, value) in
-                    slots
-                        .iter_mut()
-                        .zip([local_sum, local_file_count, local_dir_count])
-                {
-                    if fsx::overflow::checked_add_u64(slot, value) {
-                        overflow.store(true, AtomicOrdering::Relaxed);
-                    }
-                }
-            }
-        })
-        .into_iter()
-        .for_each(|result| {
-            if result
-                .as_ref()
-                .map(|entry| entry.read_children_error.is_some())
-                .unwrap_or(true)
-            {
-                scan_errors.fetch_add(1, AtomicOrdering::Relaxed);
-            }
-        });
-
-    let mut true_sizes = HashMap::with_hasher(FxBuildHasher::default());
-    let mut true_file_counts = HashMap::with_hasher(FxBuildHasher::default());
-    let mut true_dir_counts = HashMap::with_hasher(FxBuildHasher::default());
-    let mut aggregate_overflowed = aggregate_overflow.load(AtomicOrdering::Relaxed);
-    if let Some(totals) = dir_totals {
-        let entries = match Arc::try_unwrap(totals) {
-            Ok(map) => map.into_iter().collect(),
-            Err(map) => map
-                .iter()
-                .map(|entry| (entry.key().clone(), *entry.value()))
-                .collect(),
-        };
-        let (entries, overflowed) = aggregation::fold(entries);
-        aggregate_overflowed |= overflowed;
-        for (path, [size, files, dirs]) in entries {
-            if args.sizes {
-                true_sizes.insert(path.clone(), size);
-            }
-            if args.counts {
-                true_file_counts.insert(path.clone(), files);
-                true_dir_counts.insert(path, dirs);
-            }
-        }
-    }
-
-    if let Some(hardlink_sizes) = hardlink_sizes {
-        for entry in hardlink_sizes.iter() {
-            let slot = true_sizes.entry(entry.key().clone()).or_insert(0);
-            if fsx::overflow::checked_add_u64(slot, *entry.value()) {
-                aggregate_overflowed = true;
-            }
-        }
-    }
-
-    ScanResult {
-        dir_children,
-        true_sizes,
-        true_dir_counts,
-        true_file_counts,
-        git_statuses: HashMap::with_hasher(FxBuildHasher::default()),
-        errors: scan_errors.load(AtomicOrdering::Relaxed),
-        overflowed: aggregate_overflowed,
-    }
-}
-
-#[derive(Clone, Copy)]
-enum TreeSortField {
-    Name,
-    Size,
-    Time,
-    Count,
-}
-
-#[derive(Clone, Copy)]
-enum TreeSortOrder {
-    Ascending,
-    Descending,
-}
-
-#[derive(Clone, Copy)]
-struct TreeSort {
-    field: TreeSortField,
-    order: TreeSortOrder,
-}
-
-fn tree_sort(args: &Args) -> Option<TreeSort> {
-    use TreeSortOrder::*;
-    if let Some([field, order]) = args.sort.as_deref() {
-        let field = if field.eq_ignore_ascii_case("size") {
-            TreeSortField::Size
-        } else if ["time", "date", "mtime"]
-            .iter()
-            .any(|value| field.eq_ignore_ascii_case(value))
-        {
-            TreeSortField::Time
-        } else if ["count", "counts"]
-            .iter()
-            .any(|value| field.eq_ignore_ascii_case(value))
-        {
-            TreeSortField::Count
-        } else {
-            TreeSortField::Name
-        };
-        return Some(TreeSort {
-            field,
-            order: if order.eq_ignore_ascii_case("desc") {
-                Descending
-            } else {
-                Ascending
-            },
-        });
-    }
-    let (field, order) = if args.sizes && !args.times && !args.counts {
-        (TreeSortField::Size, Descending)
-    } else if args.times && !args.sizes && !args.counts {
-        (TreeSortField::Time, Descending)
-    } else if args.counts && !args.sizes && !args.times {
-        (TreeSortField::Count, Descending)
-    } else {
-        return None;
-    };
-    Some(TreeSort { field, order })
-}
-
-fn sort_cached_tree_keys<K: Ord>(
-    entries: &mut Vec<&EntryStub>,
-    limit: usize,
-    order: TreeSortOrder,
-    key: impl Fn(&EntryStub) -> K,
-) {
-    let mut keyed: Vec<_> = entries.drain(..).map(|entry| (key(entry), entry)).collect();
-    let ascending = |(ak, a): &(K, &EntryStub), (bk, b): &(K, &EntryStub)| {
-        ak.cmp(bk).then_with(|| a.path.cmp(&b.path))
-    };
-    let descending = |(ak, a): &(K, &EntryStub), (bk, b): &(K, &EntryStub)| {
-        bk.cmp(ak).then_with(|| a.path.cmp(&b.path))
-    };
-    match order {
-        TreeSortOrder::Ascending => aggregation::sort_prefix(&mut keyed, limit, ascending),
-        TreeSortOrder::Descending => aggregation::sort_prefix(&mut keyed, limit, descending),
-    }
-    entries.extend(keyed.into_iter().map(|(_, entry)| entry));
-}
-
-fn build_tree_from_cache(
-    path: &Path,
-    metadata: Option<Metadata>,
-    file_type: Option<std::fs::FileType>,
-    is_symlink_hint: Option<bool>,
-    depth: usize,
-    args: &Args,
-    scan: &ScanResult,
-    no_expand_git: bool,
-    sort: Option<TreeSort>,
-) -> Option<Node> {
-    let is_dir = metadata
-        .as_ref()
-        .map(|m| m.is_dir())
-        .or_else(|| file_type.map(|ft| ft.is_dir()))
-        .unwrap_or(false);
-    let is_symlink =
-        is_symlink_hint.unwrap_or_else(|| file_type.map(|ft| ft.is_symlink()).unwrap_or(false));
-
-    let true_size = if args.sizes && is_dir {
-        scan.true_sizes.get(path).map(|v| *v).unwrap_or(0)
-    } else {
-        metadata
-            .as_ref()
-            .map(fsx::metadata::allocated_size)
-            .unwrap_or(0)
-    };
-    let recursive_dir_count = if args.counts && is_dir {
-        scan.true_dir_counts.get(path).copied().unwrap_or(0)
-    } else {
-        0
-    };
-    let recursive_file_count = if args.counts {
-        if is_dir {
-            scan.true_file_counts.get(path).copied().unwrap_or(0)
-        } else {
-            1
-        }
-    } else {
-        0
-    };
-    let direct_git_status = scan.git_statuses.get(path).cloned();
-
-    let mut node = Node {
-        path: path.to_path_buf(),
-        name: path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| ".".to_string()),
-        metadata,
-        children: Vec::new(),
-        total_children_count: 0,
-        omitted_size: 0,
-        omitted_recursive_dir_count: 0,
-        omitted_recursive_file_count: 0,
-        omitted_dirs_count: 0,
-        omitted_files_count: 0,
-        is_dir,
-        is_symlink,
-        true_size,
-        recursive_dir_count,
-        recursive_file_count,
-        git_status: direct_git_status,
-    };
-
-    let is_git_dir = path.file_name().map(|name| name == ".git").unwrap_or(false);
-
-    if is_dir && depth < args.max_depth && !(no_expand_git && is_git_dir) {
-        if let Some(stubs) = scan.dir_children.get(path) {
-            let mut entries = stubs
-                .iter()
-                .filter(|stub| !args.dirs_only || stub.file_type.is_dir())
-                .collect::<Vec<_>>();
-
-            let limit = if depth == 0 {
-                entries.len()
-            } else {
-                entries.len().min(args.trunc)
-            };
-            let entry_size = |entry: &EntryStub| {
-                if args.sizes && entry.file_type.is_dir() {
-                    scan.true_sizes.get(&entry.path).copied().unwrap_or(0)
-                } else {
-                    entry
-                        .metadata
-                        .as_ref()
-                        .map(fsx::metadata::allocated_size)
-                        .unwrap_or(0)
-                }
-            };
-            if let Some(sort) = sort {
-                match sort.field {
-                    TreeSortField::Size => {
-                        sort_cached_tree_keys(&mut entries, limit, sort.order, entry_size)
-                    }
-                    TreeSortField::Time => {
-                        sort_cached_tree_keys(&mut entries, limit, sort.order, |entry| {
-                            entry
-                                .metadata
-                                .as_ref()
-                                .and_then(|metadata| metadata.modified().ok())
-                        })
-                    }
-                    TreeSortField::Count => {
-                        sort_cached_tree_keys(&mut entries, limit, sort.order, |entry| {
-                            if entry.file_type.is_dir() {
-                                scan.true_dir_counts
-                                    .get(&entry.path)
-                                    .copied()
-                                    .unwrap_or(0)
-                                    .saturating_add(
-                                        scan.true_file_counts
-                                            .get(&entry.path)
-                                            .copied()
-                                            .unwrap_or(0),
-                                    )
-                            } else {
-                                1
-                            }
-                        })
-                    }
-                    TreeSortField::Name => aggregation::sort_prefix(&mut entries, limit, |a, b| {
-                        let primary = cmp_name(&a.name, &b.name);
-                        if primary == Ordering::Equal {
-                            a.path.cmp(&b.path)
-                        } else if matches!(sort.order, TreeSortOrder::Descending) {
-                            primary.reverse()
-                        } else {
-                            primary
-                        }
-                    }),
-                }
-            } else {
-                // Plain default: type grouping (directories first), then
-                // alphabetical by name within each group.
-                aggregation::sort_prefix(&mut entries, limit, |a, b| {
-                    b.file_type
-                        .is_dir()
-                        .cmp(&a.file_type.is_dir())
-                        .then_with(|| cmp_name(&a.name, &b.name))
-                        .then_with(|| a.path.cmp(&b.path))
-                });
-            }
-
-            node.total_children_count = entries.len();
-            // Only the suffix was omitted. Entries filtered by -d and the
-            // displayed prefix must not contribute to the summary.
-            for stub in &entries[limit..] {
-                let dir = stub.file_type.is_dir();
-                if dir {
-                    node.omitted_dirs_count += 1;
-                } else {
-                    node.omitted_files_count += 1;
-                }
-                if args.sizes {
-                    node.omitted_size = node.omitted_size.saturating_add(entry_size(stub));
-                }
-                if args.counts {
-                    if dir {
-                        let dirs = scan.true_dir_counts.get(&stub.path).copied().unwrap_or(0);
-                        let files = scan.true_file_counts.get(&stub.path).copied().unwrap_or(0);
-                        node.omitted_recursive_dir_count = node
-                            .omitted_recursive_dir_count
-                            .saturating_add(dirs)
-                            .saturating_add(1);
-                        node.omitted_recursive_file_count =
-                            node.omitted_recursive_file_count.saturating_add(files);
-                    } else {
-                        node.omitted_recursive_file_count =
-                            node.omitted_recursive_file_count.saturating_add(1);
-                    }
-                }
-            }
-
-            for stub in entries.into_iter().take(limit) {
-                if let Some(child_node) = build_tree_from_cache(
-                    &stub.path,
-                    stub.metadata.clone(),
-                    Some(stub.file_type),
-                    Some(stub.is_symlink),
-                    depth + 1,
-                    args,
-                    scan,
-                    no_expand_git,
-                    sort,
-                ) {
-                    node.children.push(child_node);
-                }
-            }
-            if is_dir {
-                let mut aggregate_status = node.git_status.clone();
-                for child in &node.children {
-                    aggregate_status =
-                        merge_git_status(aggregate_status.as_deref(), child.git_status.as_deref());
-                }
-                node.git_status = aggregate_status;
-            }
-        }
-    }
-
-    Some(node)
-}
-
-fn print_node(
-    out: &mut dyn Write,
-    node: &Node,
-    _depth: usize,
-    prefixes: &[bool],
-    args: &Args,
-    lscolors: &LsColors,
-    use_hyperlinks: bool,
-    use_colors: bool,
-    use_git: bool,
-    hyperlink_cache: &mut fsx::terminal::HyperlinkCache,
-    count_layout: CountColumnLayout,
-    shown_dir_paths: &mut Vec<PathBuf>,
-    shown_file_paths: &mut Vec<PathBuf>,
-) -> io::Result<()> {
-    let child_count = node.children.len();
-    let total_count = node.total_children_count;
-
-    for (i, child) in node.children.iter().enumerate() {
-        let is_last = i == child_count - 1 && total_count <= child_count;
-
-        if args.sizes {
-            write_size(out, child.true_size, use_colors)?;
-        }
-
-        if args.times {
-            let time_str = child
-                .metadata
-                .as_ref()
-                .map(|m| format_time(m))
-                .unwrap_or_else(|| "-".to_string());
-            if use_colors {
-                write!(out, "{}{:>16}{} ", "\x1b[37m", time_str, "\x1b[0m")?;
-            } else {
-                write!(out, "{:>16} ", time_str)?;
-            }
-        }
-
-        if args.counts {
-            write_recursive_count_pair(
-                out,
-                child.recursive_dir_count,
-                child.recursive_file_count,
-                count_layout,
-                use_colors,
-            )?;
-        }
-        if use_git {
-            write_git_status(out, child.git_status.as_deref())?;
-        }
-
-        // Print prefix
-        for &last in prefixes {
-            if last {
-                write!(out, "    ")?;
-            } else {
-                write!(out, "│   ")?;
-            }
-        }
-
-        if is_last {
-            write!(out, "└── ")?;
-        } else {
-            write!(out, "├── ")?;
-        }
-
-        let is_exec_file = (args.classify || use_colors)
-            && !child.is_dir
-            && !child.is_symlink
-            && child
-                .metadata
-                .as_ref()
-                .map(|md| md.permissions().mode() & 0o111 != 0)
-                .unwrap_or_else(|| is_executable_path(&child.path));
-
-        let mut display_name = child.name.clone();
-        if args.classify {
-            if child.is_symlink {
-                display_name.push('@');
-            } else if child.is_dir {
-                display_name.push('/');
-            } else {
-                if is_exec_file {
-                    display_name.push('*');
-                }
-            }
-        }
-
-        let display_name = fsx::terminal::escape_terminal_text(&display_name).into_owned();
-        let colored_name = if use_colors {
-            // Styling
-            let style = if child.is_symlink {
-                lscolors.style_for_path(&child.path)
-            } else if child.is_dir {
-                if let Some(m) = child.metadata.as_ref() {
-                    lscolors.style_for_path_with_metadata(&child.path, Some(m))
-                } else {
-                    lscolors.style_for_path(&child.path)
-                }
-            } else {
-                // For regular files (including executables), prefer suffix mapping first.
-                lscolors
-                    .style_for_str(&child.name)
-                    .or_else(|| lscolors.style_for_indicator(lscolors::Indicator::RegularFile))
-            };
-            let shared_code = if !child.is_dir && !child.is_symlink {
-                fsx::colors::color_code_for_path(
-                    &child.path.to_string_lossy(),
-                    false,
-                    false,
-                    false,
-                    is_exec_file,
-                    shared_color_spec(),
-                )
-            } else {
-                None
-            };
-            if let Some(code) = shared_code {
-                format!("\x1b[{code}m{display_name}\x1b[0m")
-            } else {
-                let ansi_style = style.map(|s| s.to_nu_ansi_term_style()).unwrap_or_default();
-                ansi_style.paint(&display_name).to_string()
-            }
-        } else {
-            display_name
-        };
-
-        if use_hyperlinks {
-            write!(
-                out,
-                "{}",
-                hyperlink_cache.direct_link(&child.path, &colored_name)
-            )?;
-        } else {
-            write!(out, "{}", colored_name)?;
-        }
-        writeln!(out)?;
-        if args.cache_raw {
-            if child.is_dir {
-                shown_dir_paths.push(child.path.clone());
-            } else {
-                shown_file_paths.push(child.path.clone());
-            }
-        }
-
-        if child.is_dir {
-            let mut new_prefixes = prefixes.to_vec();
-            new_prefixes.push(is_last);
-            print_node(
-                out,
-                child,
-                _depth + 1,
-                &new_prefixes,
-                args,
-                lscolors,
-                use_hyperlinks,
-                use_colors,
-                use_git,
-                hyperlink_cache,
-                count_layout,
-                shown_dir_paths,
-                shown_file_paths,
-            )?;
-        }
-    }
-
-    if total_count > child_count && !args.hide_more_count {
-        let (dim, reset) = if use_colors {
-            ("\x1b[2m", "\x1b[0m")
-        } else {
-            ("", "")
-        };
-        if args.sizes {
-            let label = fsx::format_size_compact(node.omitted_size);
-            let field = fsx::terminal::size_field(&label, node.omitted_size, use_colors).dimmed();
-            write!(out, "{field:>SIZE_COL_WIDTH$} ")?;
-        }
-        if args.times {
-            write!(out, "{:>16} ", "")?;
-        }
-        // The size field resets itself. Keep other dim metadata separate
-        // from the unstyled tree guides and branch connector.
-        if args.counts || use_git {
-            write!(out, "{dim}")?;
-        }
-        if args.counts {
-            write_recursive_count_pair(
-                out,
-                node.omitted_recursive_dir_count,
-                node.omitted_recursive_file_count,
-                count_layout,
-                false,
-            )?;
-        }
-        if use_git {
-            write_git_status(out, None)?;
-        }
-        if args.counts || use_git {
-            write!(out, "{reset}")?;
-        }
-        for &last in prefixes {
-            if last {
-                write!(out, "    ")?;
-            } else {
-                write!(out, "│   ")?;
-            }
-        }
-        let mut omitted_parts = Vec::new();
-        if node.omitted_dirs_count > 0 {
-            let suffix = if node.omitted_dirs_count == 1 {
-                "dir"
-            } else {
-                "dirs"
-            };
-            omitted_parts.push(format!("{} more {}", node.omitted_dirs_count, suffix));
-        }
-        if node.omitted_files_count > 0 {
-            let suffix = if node.omitted_files_count == 1 {
-                "file"
-            } else {
-                "files"
-            };
-            omitted_parts.push(format!("{} more {}", node.omitted_files_count, suffix));
-        }
-        write!(out, "└── {dim}... and ")?;
-        if omitted_parts.is_empty() {
-            writeln!(out, "{} more{reset}", total_count - child_count)?;
-        } else {
-            writeln!(out, "{}{reset}", omitted_parts.join(" "))?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::ffi::OsString;
-    use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn name_comparison_matches_allocating_ascii_order() {
-        for a in ["", "a", "A", "Zoo", "zoo", "α", "é", "file12", "FILE2"] {
-            for b in ["", "b", "B", "Zoo", "zoo", "α", "É", "file2", "FILE12"] {
-                assert_eq!(
-                    cmp_name(a, b),
-                    a.to_ascii_lowercase()
-                        .cmp(&b.to_ascii_lowercase())
-                        .then_with(|| a.cmp(b))
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn presentation_does_not_force_a_full_metadata_scan() {
-        for args in [
-            ["tree", "--color=auto", "-F"],
-            ["tree", "--color=always", "-d"],
-        ] {
-            assert!(!scan_metadata_required(&Args::parse_from(args)));
-        }
-        for flag in ["-S", "-f", "-t"] {
-            assert!(scan_metadata_required(&Args::parse_from(["tree", flag])));
-        }
-        assert!(scan_metadata_required(&Args::parse_from([
-            "tree", "--sort", "mtime", "asc"
-        ])));
-    }
-
-    #[test]
-    fn truncated_classified_listing_does_not_stat_each_hidden_candidate() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("wide");
-        std::fs::create_dir(&dir).unwrap();
-        for i in 0..32 {
-            std::fs::write(dir.join(format!("entry-{i:02}")), b"").unwrap();
-        }
-        let args = Args::parse_from(["tree", "-F", "-L", "2", "-T", "1", "--color=always"]);
-        let scan = perform_unified_scan(
-            temp.path(),
-            &args,
-            2,
-            scan_metadata_required(&args),
-            true,
-            false,
-            None,
-        );
-        let candidates = scan.dir_children.get(&dir).unwrap();
-        assert_eq!(candidates.len(), 32);
-        assert!(candidates.iter().all(|entry| entry.metadata.is_none()));
-    }
-
-    #[test]
-    fn reverse_render_preserves_ansi_links_and_newline_contract() {
-        let text = ".\n├── \x1b[31mred\x1b[0m\n└── \x1b]8;;file:///tmp/b\x1b\\b\x1b]8;;\x1b\\\n";
-        let expected =
-            "┌── \x1b]8;;file:///tmp/b\x1b\\b\x1b]8;;\x1b\\\n├── \x1b[31mred\x1b[0m\n.\n";
-        assert_eq!(
-            reverse_rendered_output(text.as_bytes()),
-            expected.as_bytes()
-        );
-        assert_eq!(
-            reverse_rendered_output(text.trim_end_matches('\n').as_bytes()),
-            expected.trim_end_matches('\n').as_bytes()
-        );
-        assert_eq!(reverse_rendered_output(b""), b"");
-        assert_eq!(reverse_rendered_output(b"\n"), b"\n");
-    }
-
-    fn shallow_size_args(path: &Path) -> Args {
-        Args::try_parse_from([
-            OsString::from("tree"),
-            OsString::from("-a"),
-            OsString::from("-L"),
-            OsString::from("1"),
-            OsString::from("-S"),
-            path.as_os_str().to_os_string(),
-        ])
-        .expect("parse tree test arguments")
-    }
-
-    fn allocated(path: &Path) -> u64 {
-        let metadata = path.symlink_metadata().expect("fixture metadata");
-        fsx::metadata::allocated_size(&metadata)
-    }
-
-    #[test]
-    fn reverse_render_keeps_top_level_and_root_punctuation() {
-        let output = ".\n├── dir/\n│   ├── child\n│   └── child2\n└── last\n";
-        let reversed = String::from_utf8(reverse_rendered_output(output.as_bytes())).expect("utf8");
-        let lines: Vec<&str> = reversed.lines().collect();
-        assert_eq!(lines.first(), Some(&"┌── last"));
-        assert_eq!(lines.get(1), Some(&"│   ┌── child2"));
-        assert_eq!(lines.last(), Some(&"."));
-    }
-
-    #[test]
-    fn reverse_render_handles_wide_tree_glyphs_without_byte_slicing() {
-        let output = "  15.6G 2026-08-09 12:00 │   ├── directory/\n.\n";
-        let reversed = reverse_rendered_output(output.as_bytes());
-        assert!(String::from_utf8(reversed).is_ok());
-    }
-
-    #[test]
-    fn recursive_scan_error_uses_counted_entry_grammar() {
-        assert_eq!(
-            recursive_scan_error(1),
-            "tree: recursive scan incomplete: 1 unreadable entry"
-        );
-        assert_eq!(
-            recursive_scan_error(86),
-            "tree: recursive scan incomplete: 86 unreadable entries"
-        );
-    }
-
-    #[test]
-    fn scans_count_unreadable_directory_errors_when_permissions_are_enforced() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let root = temp.path();
-        let blocked = root.join("blocked");
-        std::fs::create_dir(&blocked).expect("blocked directory");
-        std::fs::write(blocked.join("hidden"), b"payload").expect("hidden file");
-        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o0))
-            .expect("remove permissions");
-
-        if std::fs::read_dir(&blocked).is_ok() {
-            std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700))
-                .expect("restore permissions");
-            return;
-        }
-
-        let args = shallow_size_args(root);
-        let shallow = perform_shallow_size_scan(root, &args, true, false, None);
-        let unified = perform_unified_scan(root, &args, usize::MAX, true, true, false, None);
-        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700))
-            .expect("restore permissions");
-
-        assert!(shallow.errors > 0);
-        assert!(unified.errors > 0);
-    }
-
-    #[test]
-    fn all_size_scans_dedupe_root_but_count_hardlinks_in_each_visible_subtree() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let root = temp.path();
-        let left = root.join("left");
-        let right = root.join("right");
-        std::fs::create_dir_all(&left).expect("left directory");
-        std::fs::create_dir_all(&right).expect("right directory");
-        let original = left.join("payload");
-        std::fs::write(&original, vec![0x5a; 16 * 1024]).expect("payload");
-        std::fs::hard_link(&original, right.join("payload")).expect("hardlink");
-
-        let args = shallow_size_args(root);
-        let payload_size = allocated(&original);
-        for scan in [
-            perform_shallow_size_scan(root, &args, true, false, None),
-            perform_unified_scan(root, &args, usize::MAX, true, true, false, None),
-        ] {
-            assert_eq!(scan.errors, 0);
-            assert_eq!(
-                scan.true_sizes.get(root).copied(),
-                Some(allocated(root) + allocated(&left) + allocated(&right) + payload_size)
-            );
-            assert_eq!(
-                scan.true_sizes.get(&left).copied(),
-                Some(allocated(&left) + payload_size)
-            );
-            assert_eq!(
-                scan.true_sizes.get(&right).copied(),
-                Some(allocated(&right) + payload_size)
-            );
-        }
-    }
-
-    #[test]
-    fn unified_scan_dedupes_hardlinks_at_deep_visible_levels() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let root = temp.path();
-        let left = root.join("left");
-        let right = root.join("right");
-        let left_inner = left.join("inner");
-        let right_inner = right.join("inner");
-        std::fs::create_dir_all(&left_inner).expect("left inner directory");
-        std::fs::create_dir_all(&right_inner).expect("right inner directory");
-        let original = left_inner.join("payload");
-        std::fs::write(&original, vec![0x6b; 16 * 1024]).expect("payload");
-        std::fs::hard_link(&original, right_inner.join("payload")).expect("hardlink");
-
-        let mut args = shallow_size_args(root);
-        args.max_depth = 3;
-        let scan = perform_unified_scan(root, &args, usize::MAX, true, true, false, None);
-        assert_eq!(scan.errors, 0);
-
-        let payload_size = allocated(&original);
-        assert_eq!(
-            scan.true_sizes.get(root).copied(),
-            Some(
-                allocated(root)
-                    + allocated(&left)
-                    + allocated(&right)
-                    + allocated(&left_inner)
-                    + allocated(&right_inner)
-                    + payload_size
-            )
-        );
-        assert_eq!(
-            scan.true_sizes.get(&left_inner).copied(),
-            Some(allocated(&left_inner) + payload_size)
-        );
-        assert_eq!(
-            scan.true_sizes.get(&right_inner).copied(),
-            Some(allocated(&right_inner) + payload_size)
-        );
-    }
-
-    #[test]
-    fn shallow_reductions_respect_hardlink_policy_at_both_visible_depths() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        let top = root.join("top");
-        let left = top.join("left");
-        let right = top.join("right");
-        std::fs::create_dir_all(&left).unwrap();
-        std::fs::create_dir(&right).unwrap();
-        let original = left.join("data");
-        std::fs::write(&original, vec![42; 8192]).unwrap();
-        std::fs::hard_link(&original, left.join("second-name")).unwrap();
-        std::fs::hard_link(&original, right.join("third-name")).unwrap();
-        let file_bytes = allocated(&original);
-        let dir_bytes = allocated(&top) + allocated(&left) + allocated(&right);
-        let mut args = shallow_size_args(root);
-        for (no_dedupe, top_links, left_links) in [(false, 1, 1), (true, 3, 2)] {
-            args.no_dedupe_hardlinks = no_dedupe;
-            let top_bytes = dir_bytes + top_links * file_bytes;
-            for depth in [1, 2] {
-                args.max_depth = depth;
-                for threads in [1, 4] {
-                    args.threads = Some(threads);
-                    let scan = perform_shallow_size_scan(root, &args, true, false, None);
-                    assert_eq!(scan.errors, 0);
-                    assert_eq!(scan.true_sizes[root], allocated(root) + top_bytes);
-                    assert_eq!(scan.true_sizes[&top], top_bytes);
-                    if depth == 2 {
-                        assert_eq!(
-                            scan.true_sizes[&left],
-                            allocated(&left) + left_links * file_bytes
-                        );
-                        assert_eq!(scan.true_sizes[&right], allocated(&right) + file_bytes);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn ignored_directories_are_neither_rendered_nor_aggregated() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let root = temp.path();
-        let ignored = root.join("ignored");
-        std::fs::create_dir(&ignored).expect("ignored directory");
-        std::fs::write(ignored.join("large.bin"), vec![0x33; 64 * 1024]).expect("ignored payload");
-        let ignore_file = root.join(".gitignore");
-        std::fs::write(&ignore_file, b"ignored/\n").expect("ignore rules");
-        let kept = root.join("kept.bin");
-        std::fs::write(&kept, vec![0x22; 8 * 1024]).expect("kept payload");
-
-        let args = shallow_size_args(root);
-        let matcher = build_gitignore_matcher(root, true);
-        for scan in [
-            perform_shallow_size_scan(root, &args, true, false, matcher.clone()),
-            perform_unified_scan(root, &args, usize::MAX, true, true, false, matcher),
-        ] {
-            assert_eq!(scan.errors, 0);
-
-            let root_children = scan.dir_children.get(root).expect("root children");
-            let visible_names = root_children
-                .iter()
-                .map(|entry| entry.name.as_str())
-                .collect::<Vec<_>>();
-            assert!(!visible_names.contains(&"ignored"));
-            assert!(!scan.true_sizes.contains_key(&ignored));
-            assert_eq!(
-                scan.true_sizes.get(root).copied(),
-                Some(allocated(root) + allocated(&ignore_file) + allocated(&kept))
-            );
-        }
     }
 }

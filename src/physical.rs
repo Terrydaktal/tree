@@ -1,20 +1,8 @@
 use super::*;
 use fsx::scan::{DirectoryListing, HardlinkMode, ScanRequest, SizeMode};
 
-pub(super) fn scan(
-    root: &Path,
-    args: &Args,
-    show_all: bool,
-    no_expand_git: bool,
-) -> Option<ScanResult> {
-    if !(args.sizes || args.counts)
-        || args.follow_links
-        || args.ignore
-        || (no_expand_git && root.file_name().is_some_and(|name| name == ".git"))
-    {
-        return None;
-    }
-    let request = ScanRequest {
+pub(super) fn request(root: &Path, args: &Args, show_all: bool) -> ScanRequest {
+    ScanRequest {
         root: root.to_owned(),
         retain_depth: Some(args.max_depth),
         size_mode: if args.sizes {
@@ -32,15 +20,33 @@ pub(super) fn scan(
         show_hidden: show_all,
         threads: args
             .threads
-            .unwrap_or_else(|| fsx::storage::Workload::Listing.for_path(root)),
+            .unwrap_or_else(|| fsx::storage::Workload::Metadata.for_path(root)),
         ..ScanRequest::default()
-    };
-    let live = || fsx::scan::physical_listing(&request);
+    }
+}
+
+pub(super) fn scan(
+    root: &Path,
+    args: &Args,
+    show_all: bool,
+    no_expand_git: bool,
+) -> Option<ScanResult> {
+    if !(args.sizes || args.counts)
+        || args.follow_links
+        || args.ignore
+        || (no_expand_git && root.file_name().is_some_and(|name| name == ".git"))
+    {
+        return None;
+    }
+    let request = request(root, args, show_all);
+    let live = || DirectoryListing::scan_with_errors(&request);
     #[cfg(feature = "index")]
-    let listing = indexed(&request).or_else(live)?;
+    let (listing, errors) = indexed(&request)
+        .map(|listing| (listing, 0))
+        .or_else(live)?;
     #[cfg(not(feature = "index"))]
-    let listing = live()?;
-    Some(render_data(listing, args))
+    let (listing, errors) = live()?;
+    Some(render_data(listing, errors))
 }
 
 #[cfg(feature = "index")]
@@ -76,38 +82,29 @@ fn indexed(request: &ScanRequest) -> Option<DirectoryListing> {
     Some(listing)
 }
 
-fn render_data(listing: DirectoryListing, args: &Args) -> ScanResult {
-    let mut result = ScanResult {
-        dir_children: Arc::new(DashMap::with_hasher(FxBuildHasher::default())),
-        true_sizes: HashMap::default(),
-        true_dir_counts: HashMap::default(),
-        true_file_counts: HashMap::default(),
-        git_statuses: HashMap::default(),
-        errors: 0,
-        overflowed: false,
-    };
-    for (dir, entries) in listing.children {
-        let stubs = entries
-            .into_iter()
-            .map(|(name, metadata)| EntryStub {
-                path: dir.join(&name),
-                name: name.to_string_lossy().into_owned(),
-                file_type: metadata.file_type(),
-                is_symlink: metadata.is_symlink(),
-                metadata: Some(metadata),
-            })
-            .collect();
-        result.dir_children.insert(dir, stubs);
-    }
-    for (dir, totals) in listing.totals {
-        result.overflowed |= totals.overflowed;
-        if args.counts {
-            result.true_dir_counts.insert(dir.clone(), totals.dirs);
-            result.true_file_counts.insert(dir.clone(), totals.files);
-        }
-        if args.sizes {
-            result.true_sizes.insert(dir, totals.allocated_size);
-        }
-    }
-    result
+fn render_data(listing: DirectoryListing, errors: u64) -> ScanResult {
+    let children = listing
+        .children
+        .into_iter()
+        .map(|(dir, entries)| {
+            let stubs = entries
+                .into_iter()
+                .map(|(name, metadata)| EntryStub {
+                    path: dir.join(&name),
+                    name: name.to_string_lossy().into_owned(),
+                    file_type: metadata.file_type(),
+                    is_symlink: metadata.is_symlink(),
+                    metadata: Some(metadata),
+                })
+                .collect();
+            (dir, stubs)
+        })
+        .collect();
+    ScanResult::from_listing(
+        DirectoryListing {
+            totals: listing.totals,
+            children,
+        },
+        errors,
+    )
 }

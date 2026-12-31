@@ -12,12 +12,9 @@ jemalloc = ["dep:jemallocator"]
 [dependencies]
 chrono = "0.4.44"
 clap = { version = "4.6.0", features = ["derive"] }
-fsx = { git = "https://github.com/Terrydaktal/fsx-core.git", rev = "966b9b6d71e2b412a5c18297d508c89304ff17e3", features = ["colors", "git", "ignore", "terminal", "scan"] }
-dashmap = { version = "6.1.0", features = ["rayon"] }
+fsx = { git = "https://github.com/Terrydaktal/fsx-core.git", rev = "535873e283b1b4ee9369fa0454c3c1c679505599", features = ["colors", "git", "ignore", "terminal", "scan"] }
 is-terminal = "0.4.17"
-jwalk = "0.8.1"
 lscolors = "0.21.0"
-rayon = "1.11.0"
 rustc-hash = "2.1.1"
 jemallocator = { version = "0.5.4", optional = true }
 

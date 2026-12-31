@@ -4,12 +4,12 @@ A modern, high-performance version of the `tree` utility written in Rust.
 
 ## Features
 
-- **Blazing Fast**: Uses `jwalk` for parallel directory traversal.
+- **Traversal**: Uses fsx-core for filtered, physical and indexed directory listings.
 - **Modern Terminal Support**: Includes **OSC 8 Hyperlinks** (clickable files and directories) and respects the `LS_COLORS` environment variable.
 - **Smart Truncation**: Displays the requested depth and truncates subdirectories at depth 2+ based on the `-T <value>` parameter with an `... and x more` entry.
 - **Type Classification**: Supports the `-F` flag to add suffixes (`/` for directories, `@` for symbolic links, and `*` for executables).
 - **Raw Path Cache**: Supports `--cache-raw` to write the currently displayed paths into cache files for downstream shell tooling.
-- **Optimized**: Uses `jemalloc` where available and keeps shallow size scans on a specialized ancestor-aggregation path.
+- **Optimized**: Uses `jemalloc` where available and retains only the visible levels for depth-limited listings.
 
 ## Installation
 
@@ -72,7 +72,8 @@ tree [OPTIONS] [PATH]
 - `--deep`: Alias for `-L 20 -T 2`.
 - `-f, --follow-links`: Follow symbolic links.
 - `-S, --sizes`: Show recursive sizes with the largest entries nearest the bottom and the root on the last line.
-- `-H, --no-dedupe-hardlinks`: Disable inode dedup for `--sizes` (faster, may double-count hardlinks).
+- `-H, --no-dedupe-hardlinks`: Count every name for `--sizes`, even if several names refer to the same inode. By default each displayed subtree counts an inode once. A parent can therefore be smaller than the sum of its children. The omitted row marks non-additive totals.
+  The inotify daemon checks known external hardlinks and watches for new ones within a budget. If an unguarded file gains a new link outside the watched tree, writes through it can be missed until reconciliation. For a live comparison, use `FSX_INDEX_DB=/dev/null/unused tree -aS -L 2`.
 - `-t, --times`: Show file modification times using the shared `ls`-style recent/old date layout.
 - `-c, --counts`: Show total recursive counts as `dirs` and `files` columns before the tree.
 - `-l`: Alias for `-Stc` (show sizes, times, and counts).
@@ -86,7 +87,7 @@ tree [OPTIONS] [PATH]
   - `-t` only: `time desc`
   - `-c` only: `(dirs + files) desc`
   - otherwise: type grouping (directories first), then alphabetical by name
-- `-j, --threads <THREADS>`: Override scan workers (default: 1 on rotational disks, otherwise 8).
+- `-j, --threads <THREADS>`: Override scan workers. Storage-aware defaults use one worker on rotational disks, up to eight on SSDs and up to sixteen on NVMe for recursive size scans.
 - `--color[=always|auto|never]`: Control ANSI color output (default: `never`; bare `--color` means `always`).
   - Sizes blend from green through yellow (1 GiB) to dark red (500 GiB). Sizes of 500 GiB or more are bold. A nonempty `NO_COLOR` disables automatic colour. Omitted rows are dimmed.
 - `--hyperlink[=always|auto|never]`: Control OSC 8 hyperlinks (default: `auto`; bare `--hyperlink` means `always`).
@@ -98,14 +99,18 @@ tree [OPTIONS] [PATH]
 
 ## Project Structure
 
-- `src/main.rs`: The core logic for directory traversal, tree construction, and rendering.
+- `src/main.rs`: CLI, request orchestration and error reporting.
+- `src/physical.rs`, `src/scan.rs`: route physical, indexed and filtered requests to fsx.
+- `src/build.rs`, `src/aggregation.rs`: construct visible rows and select the sorted prefix.
+- `src/git.rs`, `src/render.rs`: Git integration, branch layout and terminal output.
 - `Cargo.toml`: Dependency and optimization profile configuration.
 - `.cargo/config.toml`: Portable CPU defaults for release builds.
 - `tests/output_contract/`: Black-box tests with temporary filesystem fixtures and a reviewed rendering golden.
 
-Tree consumes the `fsx` crate for shared metadata facts, Git-ignore matching, Git status
-parsing, path normalization, count formatting, and raw fzf path-cache output. Tree retains the
-tree-specific scan optimizations, sorting, truncation, reverse layout, and branch rendering here.
+Tree delegates traversal, hardlink accounting, Git-ignore matching, status parsing,
+path normalization, formatting and raw fzf path-cache output to `fsx`. Filtered and
+link-following requests supply a skip/leaf/visit policy to the shared scanner.
+Tree owns which items to show, sorting, truncation, reverse layout and branch rendering.
 
 When a recursive size scan reaches protected subtrees, Tree renders the readable portion and then
 reports the exact number of unreadable entries as
